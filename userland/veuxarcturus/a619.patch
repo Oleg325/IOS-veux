@@ -91,10 +91,67 @@ index 94968766..d8930e95 100644
      bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
      bool marker = true;         // CP_SET_MARKER RM6_COMPUTE
 diff --git a/graphics/arcturus/runtime/ArcturusEngineCA.m b/graphics/arcturus/runtime/ArcturusEngineCA.m
-index 879680a7..efff24a6 100644
+index 879680a7..6ec48ae9 100644
 --- a/graphics/arcturus/runtime/ArcturusEngineCA.m
 +++ b/graphics/arcturus/runtime/ArcturusEngineCA.m
-@@ -3009,7 +3009,8 @@ ca_prof_start(void)
+@@ -613,6 +613,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
+ @interface ArcturusTexture : _MTLResource {
+ 	ArcturusDevice *_device;
+ 	arcturus_engine_texture *_texture;
++	arcturus_engine_texture *_laTexture;
+ 	MTLTextureUsage _usage;             /* what arcturus-engine was given: ShaderRead, ShaderWrite, or both */
+ 	MTLResourceOptions _askedOptions;   /* the descriptor's, for -unfilteredResourceOptions; what was GIVEN is shared memory */
+ 	BOOL _memoryless;                   /* asked for with MTLStorageModeMemoryless: nothing of it is kept past a pass */
+@@ -645,6 +646,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
+ - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device texture:(arcturus_engine_texture *)texture
+ 			  descriptor:(MTLTextureDescriptor *)descriptor usage:(MTLTextureUsage)usage;
+ - (arcturus_engine_texture *)hakiosTexture;
++- (arcturus_engine_texture *)hakiosLaTexture;
+ - (void)hakiosSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
+ - (void)hakiosShadow:(IOSurfaceRef)surface;
+ - (BOOL)hakiosIsShadow;
+@@ -2056,6 +2058,7 @@ HM_REFUSES_OUT_LOUD
+ @interface ArcturusRenderPipelineState : _MTLRenderPipelineState {
+ 	ArcturusDevice *_hakiosDevice;
+ 	arcturus_engine_program *_program;
++	BOOL _swizzleRg8AsLa;
+ 	uint64_t _hakiosUniqueIdentifier;   /* the base's uniqueIdentifier is a nil-stub; see the sampler */
+ 	/* an uber shader's specialisations (hakiosProgramFor:): its fragment bitcode and constants, the constant buffer
+ 	 * whose bytes choose its path, and the programs compiled for each content seen (NSNull while one compiles) */
+@@ -2095,6 +2098,8 @@ HM_REFUSES_OUT_LOUD
+ - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device program:(arcturus_engine_program *)program
+ 			  descriptor:(MTLRenderPipelineDescriptor *)descriptor;
+ - (arcturus_engine_program *)hakiosProgram;
++- (BOOL)hakiosSwizzleRg8AsLa;
++- (void)hakiosSetSwizzleRg8AsLa:(BOOL)v;
+ - (unsigned)hakiosPathRole;
+ - (unsigned)hakiosPathShift;
+ - (BOOL)hakiosPathKeepsOnZero;
+@@ -2484,8 +2489,21 @@ hm_ca_nearest(NSString *frag)
+ 			continue;
+ 		}
+ 		for (NSUInteger i = 0; i < [wantIn count]; i++) {
+-			/* (an input that does more than was asked for last: IsrcN3Oc3mtc4 is a colour matrix, not a plain sample) */
+-			cost += [wantIn[i] isEqualToString:haveIn[i]] ? 0 : 100 + labs((long)[haveIn[i] length] - (long)[wantIn[i] length]);
++			NSString *wi = wantIn[i], *hi = haveIn[i];
++			if ([wi isEqualToString:hi]) {
++				continue;
++			}
++			BOOL wCol = [wi hasPrefix:@"Isrc"] || [wi hasPrefix:@"Isrg"] || [wi hasPrefix:@"Ixrg"];
++			BOOL hCol = [hi hasPrefix:@"Isrc"] || [hi hasPrefix:@"Isrg"] || [hi hasPrefix:@"Ixrg"];
++			if (wCol && hCol && [wi length] == [hi length] && [[wi substringFromIndex:4] isEqualToString:[hi substringFromIndex:4]]) {
++				cost += 5;
++			} else if ([hi hasPrefix:@"Ialp"] && ![wi hasPrefix:@"Ialp"]) {
++				cost += 10000;
++			} else if ([wi hasPrefix:@"Ialp"] && ![hi hasPrefix:@"Ialp"]) {
++				cost += 10000;
++			} else {
++				cost += 100 + labs((long)[hi length] - (long)[wi length]);
++			}
+ 		}
+ 		for (NSUInteger i = 0; i < [wantFlags length]; i++) {
+ 			cost += [haveFlags rangeOfString:[wantFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 3 : 0;
+@@ -3009,7 +3027,8 @@ ca_prof_start(void)
   * the whole of the close animation, the widgets' text missing until the home screen stood still (30.11, every close).
   * With the device the text is there from the first frames (with the static groups off: -[ArcturusCommandBuffer initWithHakiosQueue:]).
   */
@@ -104,7 +161,7 @@ index 879680a7..efff24a6 100644
  
  /* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
  static bool
-@@ -3037,12 +3038,13 @@ hm_shown(const char *name)
+@@ -3037,12 +3056,13 @@ hm_shown(const char *name)
  	if (name == NULL) {
  		return false;
  	}
@@ -121,7 +178,7 @@ index 879680a7..efff24a6 100644
  	if (strstr(args, "metal_all=1") != NULL) {
  		return true;
  	}
-@@ -3158,6 +3160,13 @@ hm_shared_cache_parent(const char *dir)
+@@ -3158,6 +3178,13 @@ hm_shared_cache_parent(const char *dir)
  			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
  		}
  	}
@@ -135,7 +192,7 @@ index 879680a7..efff24a6 100644
  	hm_library_stand_ins();
  	ca_prof_start();
  	/* (hakios) the window server's compiled stages kept on disk (arcturus-engine: compileStage's cache), so that a
-@@ -3231,6 +3240,21 @@ hm_shared_cache_parent(const char *dir)
+@@ -3231,6 +3258,21 @@ hm_shared_cache_parent(const char *dir)
  	 * worse than none: it lets CoreAnimation choose the Metal road and abort on it.
  	 */
  	_gpu = arcturus_engine_open();
@@ -157,7 +214,7 @@ index 879680a7..efff24a6 100644
  	if (_gpu == NULL) {
  		hm_print("no device: %s\n", arcturus_engine_error());
  		[self release];
-@@ -3238,7 +3262,7 @@ hm_shared_cache_parent(const char *dir)
+@@ -3238,7 +3280,7 @@ hm_shared_cache_parent(const char *dir)
  	}
  	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
  	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
@@ -166,7 +223,56 @@ index 879680a7..efff24a6 100644
  	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
  	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
  	 * the object because the pointer is handed out for as long as the device lives. */
-@@ -8572,6 +8596,11 @@ hm_completed(arcturus_engine_cb *cb, void *context)
+@@ -4452,6 +4494,23 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
+ 	}
+ 	{
+ 		ArcturusRenderPipelineState *state = [[ArcturusRenderPipelineState alloc] initWithHakiosDevice:self program:program descriptor:descriptor];
++		if (state != nil) {
++			NSString *dlbl = [descriptor label];
++			if (dlbl != nil && [dlbl hasPrefix:@"com.apple.coreanimation.draw."]) {
++				BOOL hasColor = ([dlbl rangeOfString:@"Isrg"].location != NSNotFound ||
++						 [dlbl rangeOfString:@"Isrc"].location != NSNotFound ||
++						 [dlbl rangeOfString:@"Ixrg"].location != NSNotFound ||
++						 [dlbl rangeOfString:@"Isup"].location != NSNotFound ||
++						 [dlbl rangeOfString:@"Bvcm"].location != NSNotFound);
++				BOOL isMask = ([dlbl rangeOfString:@"Igrn"].location != NSNotFound ||
++					       [dlbl rangeOfString:@"Ialp"].location != NSNotFound ||
++					       [dlbl rangeOfString:@"Tatc"].location != NSNotFound ||
++					       [dlbl rangeOfString:@"Tcma"].location != NSNotFound);
++				if (hasColor && !isMask) {
++					[state hakiosSetSwizzleRg8AsLa:YES];
++				}
++			}
++		}
+ 		arcturus_engine_constant fc[64];
+ 		unsigned count = fs != nil ? hm_function_constants(fs, fc, 64) : 0;
+ 
+@@ -5762,6 +5821,9 @@ HM_REFUSES_OUT_LOUD
+ 	if (_turnedSurface != NULL) {
+ 		arcturus_engine_texture_free(_turnedSurface);
+ 	}
++	if (_laTexture != NULL) {
++		arcturus_engine_texture_free(_laTexture);
++	}
+ 	[_parent release];
+ 	if (_deallocator != nil) {
+ 		_deallocator(_deallocBytes, _deallocLength);
+@@ -5772,6 +5834,14 @@ HM_REFUSES_OUT_LOUD
+ }
+ 
+ - (arcturus_engine_texture *)hakiosTexture { return _texture; }
++- (arcturus_engine_texture *)hakiosLaTexture
++{
++	if (_laTexture == NULL && _texture != NULL) {
++		_laTexture = arcturus_engine_texture_new_swizzled(_texture, MTLTextureSwizzleRed, MTLTextureSwizzleRed,
++								  MTLTextureSwizzleRed, MTLTextureSwizzleGreen);
++	}
++	return _laTexture != NULL ? _laTexture : _texture;
++}
+ 
+ - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length
+ {
+@@ -8572,6 +8642,11 @@ hm_completed(arcturus_engine_cb *cb, void *context)
  		}
  	}
  	_commitSeq = __atomic_add_fetch(&hm_commit_seq, 1, __ATOMIC_RELAXED);
@@ -178,7 +284,7 @@ index 879680a7..efff24a6 100644
  	if (_canaryCount != 0) [self hakiosCanaryCommit];
  	/* each turned framebuffer drawn into, laid into its surface by the 2D engine after everything that drew it */
  	for (ArcturusTexture *t in _turned) {
-@@ -8593,6 +8622,25 @@ hm_completed(arcturus_engine_cb *cb, void *context)
+@@ -8593,6 +8668,25 @@ hm_completed(arcturus_engine_cb *cb, void *context)
  		[self retain];
  		const double heldAt = hm_now();
  		const BOOL ownWait = !met;
@@ -204,6 +310,56 @@ index 879680a7..efff24a6 100644
  		[_queue hakiosDefer:^{
  			for (NSArray *w in waits) {
  				[[w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
+@@ -10026,6 +10120,8 @@ HM_REFUSES_OUT_LOUD
+ }
+ 
+ - (arcturus_engine_program *)hakiosProgram { return _program; }
++- (BOOL)hakiosSwizzleRg8AsLa { return _swizzleRg8AsLa; }
++- (void)hakiosSetSwizzleRg8AsLa:(BOOL)v { _swizzleRg8AsLa = v; }
+ 
+ /* boot-arg metal_nospec: every draw with the pipeline's own program, no uber shader specialised */
+ static BOOL
+@@ -11739,6 +11835,26 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
+ 	if (hm_trace_draw([_pipeline hakiosProgram], arcturus_engine_program_name([_pipeline hakiosProgram]), &_pass, _fsTexPtr, _fsHighestTexture, (unsigned)primitive, 0)) {
+ 		return;
+ 	}
++	arcturus_engine_texture *drawFsTexBuf[HM_MAX_TEXTURES];
++	arcturus_engine_texture **drawFsTex = _fsTexPtr;
++	if ([_pipeline hakiosSwizzleRg8AsLa]) {
++		BOOL copied = NO;
++		for (unsigned ti = 0; ti < _fsHighestTexture; ti++) {
++			id tx = _fsTextures[ti];
++			if (tx != nil && [tx pixelFormat] == MTLPixelFormatRG8Unorm) {
++				MTLTextureSwizzleChannels sw = [tx swizzle];
++				if (sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleGreen &&
++				    sw.blue == MTLTextureSwizzleBlue && sw.alpha == MTLTextureSwizzleAlpha) {
++					if (!copied) {
++						memcpy(drawFsTexBuf, _fsTexPtr, _fsHighestTexture * sizeof(drawFsTexBuf[0]));
++						drawFsTex = drawFsTexBuf;
++						copied = YES;
++					}
++					drawFsTex[ti] = [tx hakiosLaTexture];
++				}
++			}
++		}
++	}
+ 	if (hm_luma_boost_left_out(arcturus_engine_program_name([_pipeline hakiosProgram]))) {
+ 		return;
+ 	}
+@@ -11766,11 +11882,11 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
+ 		drawn = arcturus_engine_cb_draw_indexed(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
+ 						     (unsigned)primitive, (unsigned)count, (unsigned)indexType, [(ArcturusBuffer *)indexBuffer hakiosBuffer],
+ 						     (uint64_t)indexOffset, (unsigned)instances, (int)baseVertex, (unsigned)baseInstance, _vsBufPtr, _vsOffsets, _vsHighest, _fsBufPtr,
+-						     _fsOffsets, _fsHighest, _fsTexPtr, _fsHighestTexture, _fsSampPtr, _fsHighestSampler);
++						     _fsOffsets, _fsHighest, drawFsTex, _fsHighestTexture, _fsSampPtr, _fsHighestSampler);
+ 	} else {
+ 		drawn = arcturus_engine_cb_draw3(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
+ 					      (unsigned)primitive, (unsigned)start, (unsigned)count, (unsigned)instances, (unsigned)baseInstance,
+-					      _vsBufPtr, _vsOffsets, _vsHighest, _fsBufPtr, _fsOffsets, _fsHighest, _fsTexPtr, _fsHighestTexture, _fsSampPtr, _fsHighestSampler);
++					      _vsBufPtr, _vsOffsets, _vsHighest, _fsBufPtr, _fsOffsets, _fsHighest, drawFsTex, _fsHighestTexture, _fsSampPtr, _fsHighestSampler);
+ 	}
+ 	if (coreBegan != 0) hm_fps_core(hm_now() - coreBegan);
+ 	if (drawn == 0 && _pass.visibility_mode != 0) {
 diff --git a/graphics/arcturus/src/c_api.cpp b/graphics/arcturus/src/c_api.cpp
 index d4074481..afb4d53d 100644
 --- a/graphics/arcturus/src/c_api.cpp
@@ -323,10 +479,10 @@ index b4d23835..8edaf607 100644
                  for (uint32_t w = 6; w < 16; w++) d.dword[w] = 0;
              }
 diff --git a/graphics/arcturus/src/texture.cpp b/graphics/arcturus/src/texture.cpp
-index 4fb6f473..70d0c5d7 100644
+index 4fb6f473..354d3642 100644
 --- a/graphics/arcturus/src/texture.cpp
 +++ b/graphics/arcturus/src/texture.cpp
-@@ -1459,8 +1459,11 @@ bool makeSampler(const SamplerDesc& d, Sampler* out, std::string* why) {
+@@ -1459,11 +1459,13 @@ bool makeSampler(const SamplerDesc& d, Sampler* out, std::string* why) {
      if (d.minFilter > 2 || d.magFilter > 2) {
          return refuse(why, "sampler filters min " + n(d.minFilter) + " mag " + n(d.magFilter) + ": Nearest (0), Linear (1) or bicubic (2)");
      }
@@ -334,12 +490,16 @@ index 4fb6f473..70d0c5d7 100644
 -    // turnip's VK_FILTER_CUBIC_EXT, tu6_tex_filter)
 +    // bicubic is the TP's own cubic filter (freedreno_devices.py a6xx_gen4 has_tex_filter_cubic; turnip's
 +    // VK_FILTER_CUBIC_EXT, tu6_tex_filter): a chip without it refuses it rather than filter with what it has
-+    if (!kHasTexFilterCubic && (d.minFilter == 2 || d.magFilter == 2)) {
-+        return refuse(why, "a bicubic sampler: this GPU's texture unit has no cubic filter (the A650 on)");
-+    }
++    const uint32_t effMin = (!kHasTexFilterCubic && d.minFilter == 2) ? 1u : d.minFilter;
++    const uint32_t effMag = (!kHasTexFilterCubic && d.magFilter == 2) ? 1u : d.magFilter;
      auto filter = [](uint32_t m) { return m == 2 ? A6XX_TEX_CUBIC : m == 1 ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST; };
-     f.min = filter(d.minFilter);
-     f.mag = filter(d.magFilter);
+-    f.min = filter(d.minFilter);
+-    f.mag = filter(d.magFilter);
++    f.min = filter(effMin);
++    f.mag = filter(effMag);
+     // MTLSamplerMipFilter: NotMipmapped 0 ("sampled as if it only had a single mipmap level", MTLSampler.h) is Gallium's
+     // PIPE_TEX_MIPFILTER_NONE, which sets MIPFILTER_LINEAR_FAR (fd6_texture.cc:279-280; turnip: "disables mipmapping");
+     // Nearest 1 sets neither bit; Linear 2 sets MIPFILTER_LINEAR_NEAR (fd6_texture.cc:265-270)
 diff --git a/graphics/arcturus/tools/mesa/air/air_module.c b/graphics/arcturus/tools/mesa/air/air_module.c
 index b750eab2..17c70d4a 100644
 --- a/graphics/arcturus/tools/mesa/air/air_module.c

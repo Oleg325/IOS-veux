@@ -4,6 +4,40 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 30/12/2026: ExtensionKit/PlugInKit, wallpapers, widgets, ArcturusEngine A619 fixes, Wi-Fi
+
+- **ExtensionKit / PlugInKit root cause:** `installd` (uid 33) calls `F_ADDFILESIGS_RETURN` on
+  `/System/Library/xpc/extensions.plist` + `.sig`, which fails (`errno=85`) because `veux` XNU has
+  no AMFI trust cache (`trust_cache_rt == NULL`). With `enforce_xpc_cache_code_signing = false` in
+  `/System/Library/FeatureFlags/Domain/ExtensionKit.plist` (now in `tools/veux-root-tweaks.py`),
+  `LSExtensionPointRecord` jumped from `6` to `139` and `installd` created all `516` `PluginKitPlugin`
+  containers cleanly.
+- **LaunchServices registration (`userland/veuxlsreg`):** registers `/Applications/*.app`,
+  hidden `AegirProxyApp.app`, and `PaperBoard.app` (hosting `LegacyPoster` + the 7 framework poster
+  `.appex` bundles) via `registerApplicationDictionary:` with each binary's real embedded Mach-O
+  entitlements (`CSSLOT_ENTITLEMENTS`), `Container`, `IsContainerized`, `EnvironmentVariables`, and
+  `GroupContainers`. Without `Entitlements`, `MobileSafari`/`webbookmarksd` aborted in
+  `+[NSURL fileURLWithPath:isDirectory:]` and `PosterBoard` crashed with `selectedLockPath == nil`
+  (missing `com.apple.posterkit.provider = 1`). Survives clean reboot: `244` AERs, `10/10` posters
+  with entitlements, `29` widgets, `PRBPosterExtensionDataStore` populated (>1,400 descriptors),
+  `Astronomy` icon hidden. Weather, Maps, Notes, and Photos widgets work; wallpapers open and render.
+- **ArcturusEngine (`userland/veuxarcturus/a619.patch`):**
+  - `src/texture.cpp`: `bicubic` -> `linear` fallback when `!kHasTexFilterCubic` (Adreno 619).
+  - `runtime/ArcturusEngineCA.m`: improved `hm_ca_nearest` stand-in scoring (`Isrc`/`Isrg`/`Ixrg`
+    cross-map cost `5`, `Ialp` mismatch penalty `10000`) — fixes iMessage `!` badge black background.
+  - `runtime/ArcturusEngineCA.m`: owned `_laTexture` `(R,R,R,G)` swizzle, non-mutating `drawFsTexBuf`
+    copy at draw time (fixes slot poisoning), narrowed `hasColor && !isMask` swizzle on
+    `com.apple.coreanimation.draw.*` — fixes Safari grey bar while keeping Safari buttons and the
+    4 Accessibility icons intact.
+- **Wi-Fi (`wifid`):** `wifid` hit an 18 s `SIGABRT` loop inside `-[__NSDictionaryM __setObject:forKey:]`
+  on `PRIVATE_MAC_ADDRESS_VALUE` when `/private/var/preferences/SystemConfiguration/com.apple.wifi.plist`
+  contained `PRIVATE_MAC_ADDRESS` dicts without `PRIVATE_MAC_ADDRESS_VALUE`. Removing those incomplete
+  entries restores auto-join and keeps `wifid` up cleanly across reboots.
+- **Open items:** Safari link text (`support.apple.com`) disappears during animation; `CalendarWidgetExtension`
+  spins at 100% CPU in `SwiftUI`/`AttributeGraph` (blank white widget) and `IntentsExtension`
+  (`CalendarWidget`, `MobileTimer`, `StocksDetail`) throws in `PlugInKit + 101724`; `PosterBoard` is
+  heavy on Adreno 619.
+
 ## 13/12/2026 late (k122-k129): defaults, CommCenter, Metal everywhere, governors, panel sleep, tap to wake
 
 - **Default boot-args (k123, step 0022):** what works is on without boot-args: `veuxmetal=1 metal_ws=1

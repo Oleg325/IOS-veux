@@ -40,6 +40,10 @@ screen (image versions v8-v14 in abujcec/ios-port-veux NOTES.md):
   arcturus        only with --arcturus DIR: ArcturusEngine.bundle (userland/veuxarcturus), the Adreno 619's
                   Metal plug-in, in /System/Library/Extensions; iOS loads it only when the kernel has
                   boot-arg veuxmetal=1 (without it iOS draws in software, as before)
+  extensionkit    System/Library/FeatureFlags/Domain/ExtensionKit.plist:
+                  enforce_xpc_cache_code_signing=false (XNU has no AMFI trust
+                  cache, so installd otherwise drops all 138 extension points
+                  in /System/Library/xpc/extensions.plist)
   activation      mobileactivationd data ark seeded; the actual Activated state
                   comes from its Hactivation branch, selected by the /chosen
                   security-status properties in tools/mkadt.py
@@ -69,6 +73,19 @@ def merge_pref(root, name, values):
     data.update(values)
     save(path, data, MOBILE, MOBILE, 0o600)
     print('pref', name, sorted(values))
+
+
+def extensionkit(root):
+    path = os.path.join(root, 'System/Library/FeatureFlags/Domain/ExtensionKit.plist')
+    if not os.path.exists(path):
+        print('extensionkit: plist not found, skipped')
+        return
+    st = os.stat(path)
+    data = load(path)
+    section = data.setdefault('enforce_xpc_cache_code_signing', {})
+    section['Enabled'] = False
+    save(path, data, st.st_uid, st.st_gid, st.st_mode & 0o7777, fmt=plistlib.FMT_XML)
+    print('extensionkit: enforce_xpc_cache_code_signing disabled')
 
 
 def launchd(root):
@@ -261,6 +278,7 @@ def main():
         sys.exit(__doc__)
     root = args[0]
     launchd(root)
+    extensionkit(root)
     containers(root)
     activation(root)
     audio(root, audio_driver)
