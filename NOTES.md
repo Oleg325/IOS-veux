@@ -26,17 +26,20 @@ phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/
   - `runtime/ArcturusEngineCA.m`: improved `hm_ca_nearest` stand-in scoring (`Isrc`/`Isrg`/`Ixrg`
     cross-map cost `5`, `Ialp` mismatch penalty `10000`) — fixes iMessage `!` badge black background.
   - `runtime/ArcturusEngineCA.m`: owned `_laTexture` `(R,R,R,G)` swizzle, non-mutating `drawFsTexBuf`
-    copy at draw time (fixes slot poisoning), narrowed `hasColor && !isMask` swizzle on
-    `com.apple.coreanimation.draw.*` — fixes Safari grey bar while keeping Safari buttons and the
-    4 Accessibility icons intact.
+    copy at draw time (fixes slot poisoning), swizzle restricted to `Tmua`/`Bvcm`/`Ixrg` on
+    `com.apple.coreanimation.draw.*` (excluding `Igrn`/`Ialp`/`Tatc`/`Tcma` and plain `Timg`/`Tcim` `Isrg`/`Isrc`)
+    — fixes Safari grey bar AND `support.apple.com` link text disappearing during animation while keeping
+    Safari buttons, Camera button, and the 4 Accessibility icons intact.
+  - `runtime/ArcturusEngineCA.m`: `hm_paths_on()` disabled (avoids `ca_paths` rectangle cutting dropping
+    page text during zoom in `com.apple.WebKit.GPU`).
 - **Wi-Fi (`wifid`):** `wifid` hit an 18 s `SIGABRT` loop inside `-[__NSDictionaryM __setObject:forKey:]`
   on `PRIVATE_MAC_ADDRESS_VALUE` when `/private/var/preferences/SystemConfiguration/com.apple.wifi.plist`
   contained `PRIVATE_MAC_ADDRESS` dicts without `PRIVATE_MAC_ADDRESS_VALUE`. Removing those incomplete
   entries restores auto-join and keeps `wifid` up cleanly across reboots.
-- **Open items:** Safari link text (`support.apple.com`) disappears during animation; `CalendarWidgetExtension`
-  spins at 100% CPU in `SwiftUI`/`AttributeGraph` (blank white widget) and `IntentsExtension`
-  (`CalendarWidget`, `MobileTimer`, `StocksDetail`) throws in `PlugInKit + 101724`; `PosterBoard` is
-  heavy on Adreno 619.
+- **Widgets update:** Calendar (`CalendarUpNextWidget/systemSmall`, `131 KB` timeline) and Maps
+  (`GeneralMapsWidget`, `120 KB` timeline) both finished generating timelines and work on device.
+- **Open items:** `IntentsExtension` (`CalendarWidget`, `MobileTimer`, `StocksDetail`) throws in
+  `PlugInKit + 101724`; `PosterBoard` is heavy on Adreno 619.
 
 ## 13/12/2026 late (k122-k129): defaults, CommCenter, Metal everywhere, governors, panel sleep, tap to wake
 

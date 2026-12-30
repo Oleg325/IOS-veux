@@ -91,7 +91,7 @@ index 94968766..d8930e95 100644
      bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
      bool marker = true;         // CP_SET_MARKER RM6_COMPUTE
 diff --git a/graphics/arcturus/runtime/ArcturusEngineCA.m b/graphics/arcturus/runtime/ArcturusEngineCA.m
-index 879680a7..6ec48ae9 100644
+index 879680a7..757950dd 100644
 --- a/graphics/arcturus/runtime/ArcturusEngineCA.m
 +++ b/graphics/arcturus/runtime/ArcturusEngineCA.m
 @@ -613,6 +613,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
@@ -223,18 +223,16 @@ index 879680a7..6ec48ae9 100644
  	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
  	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
  	 * the object because the pointer is handed out for as long as the device lives. */
-@@ -4452,6 +4494,23 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
+@@ -4452,6 +4494,21 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
  	}
  	{
  		ArcturusRenderPipelineState *state = [[ArcturusRenderPipelineState alloc] initWithHakiosDevice:self program:program descriptor:descriptor];
 +		if (state != nil) {
 +			NSString *dlbl = [descriptor label];
 +			if (dlbl != nil && [dlbl hasPrefix:@"com.apple.coreanimation.draw."]) {
-+				BOOL hasColor = ([dlbl rangeOfString:@"Isrg"].location != NSNotFound ||
-+						 [dlbl rangeOfString:@"Isrc"].location != NSNotFound ||
-+						 [dlbl rangeOfString:@"Ixrg"].location != NSNotFound ||
-+						 [dlbl rangeOfString:@"Isup"].location != NSNotFound ||
-+						 [dlbl rangeOfString:@"Bvcm"].location != NSNotFound);
++				BOOL hasColor = ([dlbl rangeOfString:@"Tmua"].location != NSNotFound ||
++						 [dlbl rangeOfString:@"Bvcm"].location != NSNotFound ||
++						 [dlbl rangeOfString:@"Ixrg"].location != NSNotFound); /* Swizzle RG8Unorm as LA88 (R,R,R,G) only for Tmua/Bvcm/Ixrg (not plain Timg/Tcim Isrg or Isrc) */
 +				BOOL isMask = ([dlbl rangeOfString:@"Igrn"].location != NSNotFound ||
 +					       [dlbl rangeOfString:@"Ialp"].location != NSNotFound ||
 +					       [dlbl rangeOfString:@"Tatc"].location != NSNotFound ||
@@ -247,7 +245,7 @@ index 879680a7..6ec48ae9 100644
  		arcturus_engine_constant fc[64];
  		unsigned count = fs != nil ? hm_function_constants(fs, fc, 64) : 0;
  
-@@ -5762,6 +5821,9 @@ HM_REFUSES_OUT_LOUD
+@@ -5762,6 +5819,9 @@ HM_REFUSES_OUT_LOUD
  	if (_turnedSurface != NULL) {
  		arcturus_engine_texture_free(_turnedSurface);
  	}
@@ -257,7 +255,7 @@ index 879680a7..6ec48ae9 100644
  	[_parent release];
  	if (_deallocator != nil) {
  		_deallocator(_deallocBytes, _deallocLength);
-@@ -5772,6 +5834,14 @@ HM_REFUSES_OUT_LOUD
+@@ -5772,6 +5832,14 @@ HM_REFUSES_OUT_LOUD
  }
  
  - (arcturus_engine_texture *)hakiosTexture { return _texture; }
@@ -272,7 +270,7 @@ index 879680a7..6ec48ae9 100644
  
  - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length
  {
-@@ -8572,6 +8642,11 @@ hm_completed(arcturus_engine_cb *cb, void *context)
+@@ -8572,6 +8640,11 @@ hm_completed(arcturus_engine_cb *cb, void *context)
  		}
  	}
  	_commitSeq = __atomic_add_fetch(&hm_commit_seq, 1, __ATOMIC_RELAXED);
@@ -284,7 +282,7 @@ index 879680a7..6ec48ae9 100644
  	if (_canaryCount != 0) [self hakiosCanaryCommit];
  	/* each turned framebuffer drawn into, laid into its surface by the 2D engine after everything that drew it */
  	for (ArcturusTexture *t in _turned) {
-@@ -8593,6 +8668,25 @@ hm_completed(arcturus_engine_cb *cb, void *context)
+@@ -8593,6 +8666,25 @@ hm_completed(arcturus_engine_cb *cb, void *context)
  		[self retain];
  		const double heldAt = hm_now();
  		const BOOL ownWait = !met;
@@ -310,7 +308,16 @@ index 879680a7..6ec48ae9 100644
  		[_queue hakiosDefer:^{
  			for (NSArray *w in waits) {
  				[[w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
-@@ -10026,6 +10120,8 @@ HM_REFUSES_OUT_LOUD
+@@ -9855,7 +9947,7 @@ hm_paths_on(void)
+ 		char args[1024] = "";
+ 		size_t size = sizeof(args) - 1;
+ 
+-		on = !(sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_paths=0") != NULL);
++		on = 0; /* veux: disable ca_paths rectangle cutting (prevents WebKit.GPU text disappearing on zoom) */
+ 	}
+ 	return on == 1;
+ }
+@@ -10026,6 +10118,8 @@ HM_REFUSES_OUT_LOUD
  }
  
  - (arcturus_engine_program *)hakiosProgram { return _program; }
@@ -319,7 +326,7 @@ index 879680a7..6ec48ae9 100644
  
  /* boot-arg metal_nospec: every draw with the pipeline's own program, no uber shader specialised */
  static BOOL
-@@ -11739,6 +11835,26 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
+@@ -11739,6 +11833,26 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
  	if (hm_trace_draw([_pipeline hakiosProgram], arcturus_engine_program_name([_pipeline hakiosProgram]), &_pass, _fsTexPtr, _fsHighestTexture, (unsigned)primitive, 0)) {
  		return;
  	}
@@ -346,7 +353,7 @@ index 879680a7..6ec48ae9 100644
  	if (hm_luma_boost_left_out(arcturus_engine_program_name([_pipeline hakiosProgram]))) {
  		return;
  	}
-@@ -11766,11 +11882,11 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
+@@ -11766,11 +11880,11 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
  		drawn = arcturus_engine_cb_draw_indexed(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
  						     (unsigned)primitive, (unsigned)count, (unsigned)indexType, [(ArcturusBuffer *)indexBuffer hakiosBuffer],
  						     (uint64_t)indexOffset, (unsigned)instances, (int)baseVertex, (unsigned)baseInstance, _vsBufPtr, _vsOffsets, _vsHighest, _fsBufPtr,
