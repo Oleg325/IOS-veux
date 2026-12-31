@@ -327,7 +327,7 @@ diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
 diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 --- a/bsd/dev/veux_speaker.c
 +++ b/bsd/dev/veux_speaker.c
-@@ -1,90 +1,1305 @@
+@@ -1,90 +1,1329 @@
  /*
 - * veux speakers, step 1: who is on the amplifiers' I2C bus. Read only. Boot-arg veuxspk=1.
 + * veux_speaker.c - SM6375 / veux AW88261 stereo speaker driver
@@ -403,6 +403,7 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
 +extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern uint64_t veux_scm_assign(uint64_t pa, uint64_t size, const uint32_t *dst, unsigned n);
 +
 +#define SDA                     4u
 +#define SCL                     5u
@@ -516,6 +517,7 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +static uint32_t cfg_skip_smmu = 0u;
 +static uint32_t cfg_smmu_bypass = 0u;
 +static uint32_t cfg_allzero = 0u;
++static uint32_t cfg_vm = 1u;
 +static uint32_t cfg_apr_wait_ms = 240000u;
 +static uint32_t cur_below = AW_DEFAULT_BELOW;
 +
@@ -785,28 +787,8 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	    idx, i2s1, below, sysst);
 +	return 0;
 +}
- 
- static void
--spk_thread(void *arg, wait_result_t wr_)
--{
--	(void)arg; (void)wr_;
--	IOSleep(15000);
--	uint8_t found[112];
--	int n = veux_i2c_scan(SDA, SCL, found, sizeof(found));
--	char list[200];
--	unsigned len = 0;
--	list[0] = 0;
--	for (int i = 0; i < n && len + 6 < sizeof(list); i++) {
--		len += (unsigned)snprintf(list + len, sizeof(list) - len, " %#x", found[i]);
--	}
--	printf("VEUX SPK: %d addresses answer on GPIO 4/5:%s\n", n, n > 0 ? list : " none");
--	static const uint8_t addrs[] = {0x34, 0x35, 0x36, 0x37};
--	for (unsigned i = 0; i < sizeof(addrs); i++) {
--		bool there = false;
--		for (int k = 0; k < n; k++) {
--			there |= found[k] == addrs[i];
--		}
--		if (!there) {
++
++static void
 +aw_power_down_one(uint32_t idx)
 +{
 +	uint16_t sysctrl = 0;
@@ -833,8 +815,28 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	aw_power_down_one(0u);
 +	aw_power_down_one(1u);
 +}
-+
-+static void
+ 
+ static void
+-spk_thread(void *arg, wait_result_t wr_)
+-{
+-	(void)arg; (void)wr_;
+-	IOSleep(15000);
+-	uint8_t found[112];
+-	int n = veux_i2c_scan(SDA, SCL, found, sizeof(found));
+-	char list[200];
+-	unsigned len = 0;
+-	list[0] = 0;
+-	for (int i = 0; i < n && len + 6 < sizeof(list); i++) {
+-		len += (unsigned)snprintf(list + len, sizeof(list) - len, " %#x", found[i]);
+-	}
+-	printf("VEUX SPK: %d addresses answer on GPIO 4/5:%s\n", n, n > 0 ? list : " none");
+-	static const uint8_t addrs[] = {0x34, 0x35, 0x36, 0x37};
+-	for (unsigned i = 0; i < sizeof(addrs); i++) {
+-		bool there = false;
+-		for (int k = 0; k < n; k++) {
+-			there |= found[k] == addrs[i];
+-		}
+-		if (!there) {
 +write_done_cb(uint32_t off, uint32_t len, uint32_t status)
 +{
 +	uint32_t idx;
@@ -957,7 +959,7 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +		printf("veux_spk: POOL shm va=%p cpu_pa=0x%llx adsp_pa=0x%llx size=0x%x (WCOMB)\n",
 +		    veux_audio_shm_va, (unsigned long long)shm_cpu_pa,
 +		    (unsigned long long)veux_audio_shm_pa, veux_audio_shm_size);
-+		return 0;
++		goto assign_vm;
 +	}
 +
 +	kr = kmem_alloc_contig(kernel_map, &va, SHM_TOTAL_SZ, PAGE_MASK, 0, 0,
@@ -988,6 +990,27 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	printf("veux_spk: DMA shm va=%p cpu_pa=0x%llx adsp_pa=0x%llx size=0x%x\n",
 +	    veux_audio_shm_va, (unsigned long long)shm_cpu_pa,
 +	    (unsigned long long)veux_audio_shm_pa, veux_audio_shm_size);
++
++assign_vm:
++	if (cfg_vm != 0u) {
++		static const uint32_t vms1[3] = { 0x03u, 0x16u, 0x25u };       /* HLOS, LPASS, ADSP_HEAP */
++		static const uint32_t vms2[2] = { 0x03u, 0x16u };              /* HLOS, LPASS */
++		static const uint32_t vms3[4] = { 0x03u, 0x06u, 0x16u, 0x25u }; /* HLOS, ADSP_Q6, LPASS, ADSP_HEAP */
++		const uint32_t *vms = (cfg_vm == 2u) ? vms2 : ((cfg_vm == 3u) ? vms3 : vms1);
++		unsigned nvm = (cfg_vm == 2u) ? 2u : ((cfg_vm == 3u) ? 4u : 3u);
++		uint64_t arc;
++
++		flush_dcache64((addr64_t)shm_cpu_pa, SHM_TOTAL_SZ, TRUE);
++		__asm__ volatile("dsb sy" ::: "memory");
++		IOSleep(20);
++		arc = veux_scm_assign(shm_cpu_pa, SHM_TOTAL_SZ, vms, nvm);
++		printf("veux_spk: scm_assign(pa=0x%llx sz=0x%x vm=%u n=%u) -> 0x%llx\n",
++		    (unsigned long long)shm_cpu_pa, SHM_TOTAL_SZ, cfg_vm, nvm, (unsigned long long)arc);
++		IOSleep(20);
++		if (arc != 0ull && !cfg_force) {
++			return EACCES;
++		}
++	}
 +	return 0;
 +}
 +
@@ -1472,7 +1495,9 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	}
 +	default:
 +		return ENOTTY;
-+	}
+ 	}
+-	(void)thread_terminate(current_thread());
+-	thread_block(THREAD_CONTINUE_NULL);
 +}
 +
 +static struct cdevsw spk_cdevsw = {
@@ -1591,9 +1616,7 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +			    THREAD_UNINT, 20, 1000 * NSEC_PER_USEC);
 +			thread_block(THREAD_CONTINUE_NULL);
 +		}
- 	}
--	(void)thread_terminate(current_thread());
--	thread_block(THREAD_CONTINUE_NULL);
++	}
 +}
 +
 +static void
@@ -1674,6 +1697,7 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	(void)PE_parse_boot_argn("veuxspkskip_smmu", &cfg_skip_smmu, sizeof(cfg_skip_smmu));
 +	(void)PE_parse_boot_argn("veuxspksmmu_bypass", &cfg_smmu_bypass, sizeof(cfg_smmu_bypass));
 +	(void)PE_parse_boot_argn("veuxspkzero", &cfg_allzero, sizeof(cfg_allzero));
++	(void)PE_parse_boot_argn("veuxspkvm", &cfg_vm, sizeof(cfg_vm));
 +	(void)PE_parse_boot_argn("veuxspkwait", &cfg_apr_wait_ms, sizeof(cfg_apr_wait_ms));
 +	if (PE_parse_boot_argn("veuxspkvol", &cur_below, sizeof(cur_below)) &&
 +	    cur_below > AW_MUTE_VOL_BELOW) {
