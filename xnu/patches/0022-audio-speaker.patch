@@ -327,7 +327,7 @@ diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
 diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 --- a/bsd/dev/veux_speaker.c
 +++ b/bsd/dev/veux_speaker.c
-@@ -1,90 +1,1188 @@
+@@ -1,90 +1,1223 @@
  /*
 - * veux speakers, step 1: who is on the amplifiers' I2C bus. Read only. Boot-arg veuxspk=1.
 + * veux_speaker.c - SM6375 / veux AW88261 stereo speaker driver
@@ -505,6 +505,10 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +static uint32_t cfg_macro = 0u;
 +static uint32_t cfg_stage = 99u;
 +static uint32_t cfg_skip_tlmm = 0u;
++static uint32_t cfg_chunks = TONE_CHUNKS;
++static uint32_t cfg_delay_ms = 0u;
++static uint32_t cfg_noflush = 0u;
++static uint32_t cfg_log = 0u;
 +static uint32_t cfg_apr_wait_ms = 240000u;
 +static uint32_t cur_below = AW_DEFAULT_BELOW;
 +
@@ -659,6 +663,10 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +		d = buf + data_off;
 +		plen = rd_u32_le(d + 16u);
 +		if (plen < 4u || (plen & 3u) != 0u || plen > (data_size - 20u)) {
++			continue;
++		}
++		pairs_off = data_size - plen;
++		if (pairs_off < 24u) {
  			continue;
  		}
 -		uint16_t id0 = 0, id3 = 0;
@@ -666,10 +674,6 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 -		int e3 = veux_i2c_read16(SDA, SCL, addrs[i], 0x03, &id3);
 -		printf("VEUX SPK: %#x: reg 0x00 = %#06x (err %d)%s, reg 0x03 = %#06x (err %d)\n", addrs[i], id0, e0,
 -		    !e0 && id0 == 0x2113 ? " = AW88261" : "", id3, e3);
-+		pairs_off = data_size - plen;
-+		if (pairs_off < 24u) {
-+			continue;
-+		}
 +		npairs = plen / 4u;
 +		if (npairs > ACF_MAX_REGS) {
 +			npairs = ACF_MAX_REGS;
@@ -845,6 +849,9 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +		__atomic_store_n(&last_wr_status, status, __ATOMIC_RELAXED);
 +		__atomic_fetch_add(&wr_err_cnt, 1u, __ATOMIC_RELAXED);
 +	}
++	if (cfg_log) {
++		printf("veux_spk: wr_done off=0x%x len=%u status=0x%x\n", off, len, status);
++	}
 +	thread_wakeup((event_t)&wr_wait_chan);
 +}
 +
@@ -972,9 +979,24 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +		return err;
 +	}
 +	off = idx * SHM_REGION_SZ;
++	if (cfg_log) {
++		printf("veux_spk: chunk slot=%u off=0x%x pa=0x%llx memcpy...\n",
++		    idx, off, (unsigned long long)(shm_cpu_pa + off));
++		IOSleep(20);
++	}
 +	memcpy(veux_audio_shm_va + off, pcm, nbytes);
-+	flush_dcache64((addr64_t)(shm_cpu_pa + off), nbytes, TRUE);
-+	__asm__ volatile("dsb sy" ::: "memory");
++	if (!cfg_noflush) {
++		if (cfg_log) {
++			printf("veux_spk: chunk flush_dcache64...\n");
++			IOSleep(20);
++		}
++		flush_dcache64((addr64_t)(shm_cpu_pa + off), nbytes, TRUE);
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
++	if (cfg_log) {
++		printf("veux_spk: chunk apr_write...\n");
++		IOSleep(20);
++	}
 +
 +	err = veux_audio_apr_write(off, nbytes);
 +	if (err != 0) {
@@ -1206,27 +1228,36 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +		return;
 +	}
 +
-+	printf("veux_spk: mode 2 playing 2 s 1 kHz stereo sine (bclk=%u bits=%u below=%u)\n",
-+	    cfg_bclk_hz, cfg_bit_width, cur_below);
++	printf("veux_spk: mode 2 playing %u chunks 1 kHz stereo sine (bclk=%u bits=%u below=%u noflush=%u delay=%u)\n",
++	    cfg_chunks, cfg_bclk_hz, cfg_bit_width, cur_below, cfg_noflush, cfg_delay_ms);
 +
 +	__atomic_store_n(&wr_done_cnt, 0u, __ATOMIC_RELAXED);
 +	__atomic_store_n(&wr_err_cnt, 0u, __ATOMIC_RELAXED);
 +	__atomic_store_n(&last_wr_status, 0u, __ATOMIC_RELAXED);
 +
-+	for (c = 0; c < TONE_CHUNKS; c++) {
-+		for (f = 0; f < CHUNK_FRAMES; f++) {
-+			uint32_t g = c * CHUNK_FRAMES + f;
-+			int32_t s = sine48[g % 48u];
-+			if (g < fade_frames) {
-+				s = (s * (int32_t)g) / (int32_t)fade_frames;
-+			} else if (g >= total_frames - fade_frames) {
-+				s = (s * (int32_t)(total_frames - 1u - g)) / (int32_t)fade_frames;
++	if (cfg_chunks == 0u) {
++		printf("veux_spk: 0 chunks requested, holding stream open 2000 ms\n");
++		IOSleep(2000);
++	} else {
++		total_frames = cfg_chunks * CHUNK_FRAMES;
++		for (c = 0; c < cfg_chunks; c++) {
++			for (f = 0; f < CHUNK_FRAMES; f++) {
++				uint32_t g = c * CHUNK_FRAMES + f;
++				int32_t s = sine48[g % 48u];
++				if (g < fade_frames) {
++					s = (s * (int32_t)g) / (int32_t)fade_frames;
++				} else if (g >= total_frames - fade_frames) {
++					s = (s * (int32_t)(total_frames - 1u - g)) / (int32_t)fade_frames;
++				}
++				chunk[f * 2u] = (int16_t)s;
++				chunk[f * 2u + 1u] = (int16_t)s;
 +			}
-+			chunk[f * 2u] = (int16_t)s;
-+			chunk[f * 2u + 1u] = (int16_t)s;
-+		}
-+		if (submit_pcm_chunk(chunk, CHUNK_BYTES) != 0) {
-+			break;
++			if (submit_pcm_chunk(chunk, CHUNK_BYTES) != 0) {
++				break;
++			}
++			if (cfg_delay_ms > 0u) {
++				IOSleep(cfg_delay_ms);
++			}
 +		}
 +	}
 +
@@ -1557,6 +1588,10 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	(void)PE_parse_boot_argn("veuxspkmacro", &cfg_macro, sizeof(cfg_macro));
 +	(void)PE_parse_boot_argn("veuxspkstage", &cfg_stage, sizeof(cfg_stage));
 +	(void)PE_parse_boot_argn("veuxspkskip_tlmm", &cfg_skip_tlmm, sizeof(cfg_skip_tlmm));
++	(void)PE_parse_boot_argn("veuxspkchunks", &cfg_chunks, sizeof(cfg_chunks));
++	(void)PE_parse_boot_argn("veuxspkdelay", &cfg_delay_ms, sizeof(cfg_delay_ms));
++	(void)PE_parse_boot_argn("veuxspknoflush", &cfg_noflush, sizeof(cfg_noflush));
++	(void)PE_parse_boot_argn("veuxspklog", &cfg_log, sizeof(cfg_log));
 +	(void)PE_parse_boot_argn("veuxspkwait", &cfg_apr_wait_ms, sizeof(cfg_apr_wait_ms));
 +	if (PE_parse_boot_argn("veuxspkvol", &cur_below, sizeof(cur_below)) &&
 +	    cur_below > AW_MUTE_VOL_BELOW) {
