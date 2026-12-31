@@ -327,7 +327,7 @@ diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
 diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 --- a/bsd/dev/veux_speaker.c
 +++ b/bsd/dev/veux_speaker.c
-@@ -1,90 +1,1223 @@
+@@ -1,90 +1,1305 @@
  /*
 - * veux speakers, step 1: who is on the amplifiers' I2C bus. Read only. Boot-arg veuxspk=1.
 + * veux_speaker.c - SM6375 / veux AW88261 stereo speaker driver
@@ -365,6 +365,7 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 -#include <kern/sched_prim.h>
  #include <mach/mach_time.h>
 +#include <machine/machine_routines.h>
++#include <machine/memory_types.h>
 +#include <arm/caches_internal.h>
 +#include <vm/pmap.h>
 +#include <vm/vm_kern.h>
@@ -400,6 +401,7 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +extern bool veux_smmu_identity(uint32_t sid, uint32_t mask, const char *who);
 +extern bool veux_apr_up(void);
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
 +extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 +
 +#define SDA                     4u
@@ -509,6 +511,11 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +static uint32_t cfg_delay_ms = 0u;
 +static uint32_t cfg_noflush = 0u;
 +static uint32_t cfg_log = 0u;
++static uint32_t cfg_pool_pa = 0u;
++static uint32_t cfg_sid = AUDIO_SMMU_SID;
++static uint32_t cfg_skip_smmu = 0u;
++static uint32_t cfg_smmu_bypass = 0u;
++static uint32_t cfg_allzero = 0u;
 +static uint32_t cfg_apr_wait_ms = 240000u;
 +static uint32_t cur_below = AW_DEFAULT_BELOW;
 +
@@ -572,28 +579,8 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +{
 +	return veux_i2c_write16(SDA, SCL, aw_addrs[idx], reg, val);
 +}
- 
- static void
--spk_thread(void *arg, wait_result_t wr_)
--{
--	(void)arg; (void)wr_;
--	IOSleep(15000);
--	uint8_t found[112];
--	int n = veux_i2c_scan(SDA, SCL, found, sizeof(found));
--	char list[200];
--	unsigned len = 0;
--	list[0] = 0;
--	for (int i = 0; i < n && len + 6 < sizeof(list); i++) {
--		len += (unsigned)snprintf(list + len, sizeof(list) - len, " %#x", found[i]);
--	}
--	printf("VEUX SPK: %d addresses answer on GPIO 4/5:%s\n", n, n > 0 ? list : " none");
--	static const uint8_t addrs[] = {0x34, 0x35, 0x36, 0x37};
--	for (unsigned i = 0; i < sizeof(addrs); i++) {
--		bool there = false;
--		for (int k = 0; k < n; k++) {
--			there |= found[k] == addrs[i];
--		}
--		if (!there) {
++
++static void
 +aw_log_status(uint32_t idx, const char *tag)
 +{
 +	uint16_t sysst = 0, sysint = 0, vbat = 0, temp = 0;
@@ -667,13 +654,8 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +		}
 +		pairs_off = data_size - plen;
 +		if (pairs_off < 24u) {
- 			continue;
- 		}
--		uint16_t id0 = 0, id3 = 0;
--		int e0 = veux_i2c_read16(SDA, SCL, addrs[i], 0x00, &id0);
--		int e3 = veux_i2c_read16(SDA, SCL, addrs[i], 0x03, &id3);
--		printf("VEUX SPK: %#x: reg 0x00 = %#06x (err %d)%s, reg 0x03 = %#06x (err %d)\n", addrs[i], id0, e0,
--		    !e0 && id0 == 0x2113 ? " = AW88261" : "", id3, e3);
++			continue;
++		}
 +		npairs = plen / 4u;
 +		if (npairs > ACF_MAX_REGS) {
 +			npairs = ACF_MAX_REGS;
@@ -690,9 +672,7 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	if (found == 0u) {
 +		printf("veux_spk: ACF contained no matching prof=0 entries\n");
 +		return ENOENT;
- 	}
--	(void)thread_terminate(current_thread());
--	thread_block(THREAD_CONTINUE_NULL);
++	}
 +	return 0;
 +}
 +
@@ -805,8 +785,28 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	    idx, i2s1, below, sysst);
 +	return 0;
 +}
-+
-+static void
+ 
+ static void
+-spk_thread(void *arg, wait_result_t wr_)
+-{
+-	(void)arg; (void)wr_;
+-	IOSleep(15000);
+-	uint8_t found[112];
+-	int n = veux_i2c_scan(SDA, SCL, found, sizeof(found));
+-	char list[200];
+-	unsigned len = 0;
+-	list[0] = 0;
+-	for (int i = 0; i < n && len + 6 < sizeof(list); i++) {
+-		len += (unsigned)snprintf(list + len, sizeof(list) - len, " %#x", found[i]);
+-	}
+-	printf("VEUX SPK: %d addresses answer on GPIO 4/5:%s\n", n, n > 0 ? list : " none");
+-	static const uint8_t addrs[] = {0x34, 0x35, 0x36, 0x37};
+-	for (unsigned i = 0; i < sizeof(addrs); i++) {
+-		bool there = false;
+-		for (int k = 0; k < n; k++) {
+-			there |= found[k] == addrs[i];
+-		}
+-		if (!there) {
 +aw_power_down_one(uint32_t idx)
 +{
 +	uint16_t sysctrl = 0;
@@ -875,8 +875,13 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +					break;
 +				}
 +			}
-+			continue;
-+		}
+ 			continue;
+ 		}
+-		uint16_t id0 = 0, id3 = 0;
+-		int e0 = veux_i2c_read16(SDA, SCL, addrs[i], 0x00, &id0);
+-		int e3 = veux_i2c_read16(SDA, SCL, addrs[i], 0x03, &id3);
+-		printf("VEUX SPK: %#x: reg 0x00 = %#06x (err %d)%s, reg 0x03 = %#06x (err %d)\n", addrs[i], id0, e0,
+-		    !e0 && id0 == 0x2113 ? " = AW88261" : "", id3, e3);
 +		if (elapsed >= timeout_ms) {
 +			return ETIMEDOUT;
 +		}
@@ -936,6 +941,25 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	uint64_t pa0;
 +	uint32_t pg;
 +
++	if (cfg_pool_pa != 0u) {
++		va = ml_io_map_unmappable((vm_offset_t)cfg_pool_pa, SHM_TOTAL_SZ, VM_WIMG_WCOMB);
++		if (va == 0) {
++			printf("veux_spk: ml_io_map_unmappable(0x%x) failed\n", cfg_pool_pa);
++			return ENOMEM;
++		}
++		pa0 = (uint64_t)cfg_pool_pa;
++		memset((void *)va, 0, SHM_TOTAL_SZ);
++		cfg_noflush = 1u;
++		shm_cpu_pa = pa0;
++		veux_audio_shm_va = (uint8_t *)va;
++		veux_audio_shm_pa = cfg_shift ? (pa0 | (((uint64_t)cfg_sid & 0xful) << 32)) : pa0;
++		veux_audio_shm_size = SHM_TOTAL_SZ;
++		printf("veux_spk: POOL shm va=%p cpu_pa=0x%llx adsp_pa=0x%llx size=0x%x (WCOMB)\n",
++		    veux_audio_shm_va, (unsigned long long)shm_cpu_pa,
++		    (unsigned long long)veux_audio_shm_pa, veux_audio_shm_size);
++		return 0;
++	}
++
 +	kr = kmem_alloc_contig(kernel_map, &va, SHM_TOTAL_SZ, PAGE_MASK, 0, 0,
 +	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
 +	if (kr != KERN_SUCCESS) {
@@ -959,12 +983,52 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +
 +	shm_cpu_pa = pa0;
 +	veux_audio_shm_va = (uint8_t *)va;
-+	veux_audio_shm_pa = cfg_shift ? (pa0 | (((uint64_t)AUDIO_SMMU_SID & 0xful) << 32)) : pa0;
++	veux_audio_shm_pa = cfg_shift ? (pa0 | (((uint64_t)cfg_sid & 0xful) << 32)) : pa0;
 +	veux_audio_shm_size = SHM_TOTAL_SZ;
 +	printf("veux_spk: DMA shm va=%p cpu_pa=0x%llx adsp_pa=0x%llx size=0x%x\n",
 +	    veux_audio_shm_va, (unsigned long long)shm_cpu_pa,
 +	    (unsigned long long)veux_audio_shm_pa, veux_audio_shm_size);
 +	return 0;
++}
++
++static bool
++smmu_set_bypass(uint32_t sid)
++{
++	volatile uint32_t *s = (volatile uint32_t *)ml_io_map(0x0c600000ul, 0x80000ul);
++	uint32_t id0, nsmr, i, freeslot = ~0u, slot = ~0u;
++
++	if (s == NULL) {
++		printf("veux_spk: smmu_set_bypass map failed\n");
++		return false;
++	}
++	id0 = s[0x20 / 4];
++	nsmr = id0 & 0xffu;
++	for (i = 0; i < nsmr && i < 128u; i++) {
++		uint32_t smr = s[(0x800u + 4u * i) / 4];
++		if ((smr >> 31) != 0u && (smr & 0x7fffu) == (sid & 0x7fffu)) {
++			slot = i;
++			break;
++		}
++		if ((smr >> 31) == 0u && freeslot == ~0u) {
++			freeslot = i;
++		}
++	}
++	if (slot == ~0u) {
++		slot = freeslot;
++	}
++	if (slot == ~0u) {
++		printf("veux_spk: smmu_set_bypass no free SMR\n");
++		return false;
++	}
++	s[(0xc00u + 4u * slot) / 4] = 0x00010000u; /* S2CR type=1: BYPASS */
++	s[(0x800u + 4u * slot) / 4] = (1u << 31) | (sid & 0x7fffu);
++	s[0x70 / 4] = 0u; /* sTLBGSYNC */
++	for (i = 0; i < 100000u && (s[0x74 / 4] & 1u) != 0u; i++) {
++		delay(1);
++	}
++	printf("veux_spk: smmu bypass sid=0x%x SMR%u=0x%08x S2CR=0x%08x sGFSR=0x%08x\n",
++	    sid, slot, s[(0x800u + 4u * slot) / 4], s[(0xc00u + 4u * slot) / 4], s[0x48 / 4]);
++	return true;
 +}
 +
 +static int
@@ -1064,12 +1128,19 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +		return ECANCELED;
 +	}
 +
-+	printf("veux_spk: [stage 3] SMMU identity(0x%x) + DMA\n", AUDIO_SMMU_SID);
++	printf("veux_spk: [stage 3] SMMU sid=0x%x skip=%u bypass=%u + DMA\n",
++	    cfg_sid, cfg_skip_smmu, cfg_smmu_bypass);
 +	IOSleep(50);
-+	if (!veux_smmu_identity(AUDIO_SMMU_SID, 0u, "audio")) {
-+		printf("veux_spk: veux_smmu_identity(0x%x) failed\n", AUDIO_SMMU_SID);
-+		if (!cfg_force) {
++	if (cfg_smmu_bypass) {
++		if (!smmu_set_bypass(cfg_sid) && !cfg_force) {
 +			return EIO;
++		}
++	} else if (!cfg_skip_smmu) {
++		if (!veux_smmu_identity(cfg_sid, 0u, "audio")) {
++			printf("veux_spk: veux_smmu_identity(0x%x) failed\n", cfg_sid);
++			if (!cfg_force) {
++				return EIO;
++			}
 +		}
 +	}
 +
@@ -1241,16 +1312,20 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	} else {
 +		total_frames = cfg_chunks * CHUNK_FRAMES;
 +		for (c = 0; c < cfg_chunks; c++) {
-+			for (f = 0; f < CHUNK_FRAMES; f++) {
-+				uint32_t g = c * CHUNK_FRAMES + f;
-+				int32_t s = sine48[g % 48u];
-+				if (g < fade_frames) {
-+					s = (s * (int32_t)g) / (int32_t)fade_frames;
-+				} else if (g >= total_frames - fade_frames) {
-+					s = (s * (int32_t)(total_frames - 1u - g)) / (int32_t)fade_frames;
++			if (cfg_allzero) {
++				memset(chunk, 0, CHUNK_BYTES);
++			} else {
++				for (f = 0; f < CHUNK_FRAMES; f++) {
++					uint32_t g = c * CHUNK_FRAMES + f;
++					int32_t s = sine48[g % 48u];
++					if (g < fade_frames) {
++						s = (s * (int32_t)g) / (int32_t)fade_frames;
++					} else if (g >= total_frames - fade_frames) {
++						s = (s * (int32_t)(total_frames - 1u - g)) / (int32_t)fade_frames;
++					}
++					chunk[f * 2u] = (int16_t)s;
++					chunk[f * 2u + 1u] = (int16_t)s;
 +				}
-+				chunk[f * 2u] = (int16_t)s;
-+				chunk[f * 2u + 1u] = (int16_t)s;
 +			}
 +			if (submit_pcm_chunk(chunk, CHUNK_BYTES) != 0) {
 +				break;
@@ -1516,7 +1591,9 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +			    THREAD_UNINT, 20, 1000 * NSEC_PER_USEC);
 +			thread_block(THREAD_CONTINUE_NULL);
 +		}
-+	}
+ 	}
+-	(void)thread_terminate(current_thread());
+-	thread_block(THREAD_CONTINUE_NULL);
 +}
 +
 +static void
@@ -1592,6 +1669,11 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	(void)PE_parse_boot_argn("veuxspkdelay", &cfg_delay_ms, sizeof(cfg_delay_ms));
 +	(void)PE_parse_boot_argn("veuxspknoflush", &cfg_noflush, sizeof(cfg_noflush));
 +	(void)PE_parse_boot_argn("veuxspklog", &cfg_log, sizeof(cfg_log));
++	(void)PE_parse_boot_argn("veuxspkpa", &cfg_pool_pa, sizeof(cfg_pool_pa));
++	(void)PE_parse_boot_argn("veuxspksid", &cfg_sid, sizeof(cfg_sid));
++	(void)PE_parse_boot_argn("veuxspkskip_smmu", &cfg_skip_smmu, sizeof(cfg_skip_smmu));
++	(void)PE_parse_boot_argn("veuxspksmmu_bypass", &cfg_smmu_bypass, sizeof(cfg_smmu_bypass));
++	(void)PE_parse_boot_argn("veuxspkzero", &cfg_allzero, sizeof(cfg_allzero));
 +	(void)PE_parse_boot_argn("veuxspkwait", &cfg_apr_wait_ms, sizeof(cfg_apr_wait_ms));
 +	if (PE_parse_boot_argn("veuxspkvol", &cur_below, sizeof(cur_below)) &&
 +	    cur_below > AW_MUTE_VOL_BELOW) {
