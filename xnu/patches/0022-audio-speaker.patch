@@ -327,7 +327,7 @@ diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
 diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 --- a/bsd/dev/veux_speaker.c
 +++ b/bsd/dev/veux_speaker.c
-@@ -1,90 +1,1123 @@
+@@ -1,90 +1,1188 @@
  /*
 - * veux speakers, step 1: who is on the amplifiers' I2C bus. Read only. Boot-arg veuxspk=1.
 + * veux_speaker.c - SM6375 / veux AW88261 stereo speaker driver
@@ -368,13 +368,13 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +#include <arm/caches_internal.h>
 +#include <vm/pmap.h>
 +#include <vm/vm_kern.h>
++
++#include "veux_audio_apr.h"
  
 -extern void IOSleep(unsigned int milliseconds);
 -extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 -extern void thread_deallocate(thread_t);
 -extern kern_return_t thread_terminate(thread_t);
-+#include "veux_audio_apr.h"
-+
 +extern void IOSleep(unsigned int ms);
 +extern kern_return_t kernel_thread_start(thread_continue_t continuation,
 +    void *parameter, thread_t *new_thread);
@@ -500,9 +500,11 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +static vm_offset_t lpass_tlmm_va;
 +static uint32_t cfg_bclk_hz = 1536000u;
 +static uint16_t cfg_bit_width = 16u;
-+static uint32_t cfg_shift = 1u;
++static uint32_t cfg_shift = 0u;
 +static uint32_t cfg_force = 0u;
 +static uint32_t cfg_macro = 0u;
++static uint32_t cfg_stage = 99u;
++static uint32_t cfg_skip_tlmm = 0u;
 +static uint32_t cfg_apr_wait_ms = 240000u;
 +static uint32_t cur_below = AW_DEFAULT_BELOW;
 +
@@ -566,19 +568,6 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +{
 +	return veux_i2c_write16(SDA, SCL, aw_addrs[idx], reg, val);
 +}
-+
-+static void
-+aw_log_status(uint32_t idx, const char *tag)
-+{
-+	uint16_t sysst = 0, sysint = 0, vbat = 0, temp = 0;
-+
-+	(void)aw_read(idx, AW_REG_SYSST, &sysst);
-+	(void)aw_read(idx, AW_REG_SYSINT, &sysint);
-+	(void)aw_read(idx, AW_REG_VBAT, &vbat);
-+	(void)aw_read(idx, AW_REG_TEMP, &temp);
-+	printf("veux_spk: %s spk%u(0x%02x) SYSST=0x%04x SYSINT=0x%04x VBAT=0x%04x TEMP=0x%04x\n",
-+	    tag, idx, aw_addrs[idx], sysst, sysint, vbat, temp);
-+}
  
  static void
 -spk_thread(void *arg, wait_result_t wr_)
@@ -601,6 +590,19 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 -			there |= found[k] == addrs[i];
 -		}
 -		if (!there) {
++aw_log_status(uint32_t idx, const char *tag)
++{
++	uint16_t sysst = 0, sysint = 0, vbat = 0, temp = 0;
++
++	(void)aw_read(idx, AW_REG_SYSST, &sysst);
++	(void)aw_read(idx, AW_REG_SYSINT, &sysint);
++	(void)aw_read(idx, AW_REG_VBAT, &vbat);
++	(void)aw_read(idx, AW_REG_TEMP, &temp);
++	printf("veux_spk: %s spk%u(0x%02x) SYSST=0x%04x SYSINT=0x%04x VBAT=0x%04x TEMP=0x%04x\n",
++	    tag, idx, aw_addrs[idx], sysst, sysint, vbat, temp);
++}
++
++static void
 +aw_set_vol_hw(uint32_t idx, uint32_t below)
 +{
 +	uint16_t cur = 0;
@@ -652,6 +654,11 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +			continue;
 +		}
 +		if (data_size < 24u || data_off > len || data_size > (len - data_off)) {
++			continue;
++		}
++		d = buf + data_off;
++		plen = rd_u32_le(d + 16u);
++		if (plen < 4u || (plen & 3u) != 0u || plen > (data_size - 20u)) {
  			continue;
  		}
 -		uint16_t id0 = 0, id3 = 0;
@@ -659,11 +666,6 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 -		int e3 = veux_i2c_read16(SDA, SCL, addrs[i], 0x03, &id3);
 -		printf("VEUX SPK: %#x: reg 0x00 = %#06x (err %d)%s, reg 0x03 = %#06x (err %d)\n", addrs[i], id0, e0,
 -		    !e0 && id0 == 0x2113 ? " = AW88261" : "", id3, e3);
-+		d = buf + data_off;
-+		plen = rd_u32_le(d + 16u);
-+		if (plen < 4u || (plen & 3u) != 0u || plen > (data_size - 20u)) {
-+			continue;
-+		}
 +		pairs_off = data_size - plen;
 +		if (pairs_off < 24u) {
 +			continue;
@@ -895,8 +897,15 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +{
 +	volatile uint32_t *cfg = (volatile uint32_t *)(lpass_tlmm_va + pin * 0x1000ul + LPASS_TLMM_CFG_OFF);
 +	volatile uint32_t *io = (volatile uint32_t *)(lpass_tlmm_va + pin * 0x1000ul + LPASS_TLMM_IO_OFF);
++	uint32_t old_cfg, new_cfg;
 +
-+	*cfg = (func << 2) | (3u << 6) | (1u << 9);
++	printf("veux_spk: TLMM pin%u reading cfg...\n", pin);
++	IOSleep(20);
++	old_cfg = *cfg;
++	new_cfg = (old_cfg & ~0x3ffu) | (func << 2) | (3u << 6) | (1u << 9);
++	printf("veux_spk: TLMM pin%u old_cfg=0x%08x -> new_cfg=0x%08x\n", pin, old_cfg, new_cfg);
++	IOSleep(20);
++	*cfg = new_cfg;
 +	*io = (1u << 1);
 +}
 +
@@ -992,6 +1001,8 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	}
 +	printf("veux_spk: APR up after %u ms\n", waited);
 +
++	printf("veux_spk: [stage 1] calling core_ready(15000)\n");
++	IOSleep(50);
 +	err = veux_audio_apr_core_ready(15000u);
 +	if (err != 0) {
 +		printf("veux_spk: APR core not ready (%d)\n", err);
@@ -999,7 +1010,13 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +			return err;
 +		}
 +	}
++	if (cfg_stage <= 1u) {
++		printf("veux_spk: stopping at stage %u\n", cfg_stage);
++		return ECANCELED;
++	}
 +
++	printf("veux_spk: [stage 2] voting DCODEC block 0x4\n");
++	IOSleep(50);
 +	err = veux_audio_apr_vote_lpass(VEUX_LPASS_CORE_HW_DCODEC_BLOCK, &dcodec_client_handle);
 +	if (err != 0) {
 +		printf("veux_spk: DCODEC LPASS vote failed (%d)\n", err);
@@ -1011,6 +1028,8 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	}
 +
 +	if (cfg_macro) {
++		printf("veux_spk: [stage 2] voting MACRO block 0x3\n");
++		IOSleep(50);
 +		err = veux_audio_apr_vote_lpass(VEUX_LPASS_CORE_HW_MACRO_BLOCK, &macro_client_handle);
 +		if (err != 0) {
 +			printf("veux_spk: MACRO LPASS vote failed (%d)\n", err);
@@ -1018,14 +1037,13 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +			macro_voted = true;
 +		}
 +	}
-+
-+	lpass_tlmm_va = ml_io_map(LPASS_TLMM_PA, LPASS_TLMM_SZ);
-+	if (lpass_tlmm_va == 0) {
-+		printf("veux_spk: ml_io_map LPASS TLMM failed\n");
-+		return ENOMEM;
++	if (cfg_stage <= 2u) {
++		printf("veux_spk: stopping at stage %u\n", cfg_stage);
++		return ECANCELED;
 +	}
-+	lpass_tlmm_mux_i2s();
 +
++	printf("veux_spk: [stage 3] SMMU identity(0x%x) + DMA\n", AUDIO_SMMU_SID);
++	IOSleep(50);
 +	if (!veux_smmu_identity(AUDIO_SMMU_SID, 0u, "audio")) {
 +		printf("veux_spk: veux_smmu_identity(0x%x) failed\n", AUDIO_SMMU_SID);
 +		if (!cfg_force) {
@@ -1037,9 +1055,14 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	if (err != 0) {
 +		return err;
 +	}
-+
 +	veux_audio_apr_set_write_done(write_done_cb);
++	if (cfg_stage <= 3u) {
++		printf("veux_spk: stopping at stage %u\n", cfg_stage);
++		return ECANCELED;
++	}
 +
++	printf("veux_spk: [stage 4] probing AW88261 on I2C 0x34/0x35\n");
++	IOSleep(50);
 +	for (i = 0; i < AW_NUM_SPK; i++) {
 +		uint16_t id = 0;
 +		if (aw_read(i, AW_REG_ID, &id) == 0 && id == AW_CHIP_ID) {
@@ -1051,9 +1074,30 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +			printf("veux_spk: no AW88261 at 0x%02x (id=0x%04x)\n", aw_addrs[i], id);
 +		}
 +	}
++	if (cfg_stage <= 4u) {
++		printf("veux_spk: stopping at stage %u (found=%u)\n", cfg_stage, found);
++		return ECANCELED;
++	}
 +	if (found == 0u) {
 +		printf("veux_spk: no AW88261 amplifiers found\n");
 +		return ENODEV;
++	}
++
++	if (!cfg_skip_tlmm) {
++		printf("veux_spk: [stage 5] mapping & muxing LPASS TLMM 0x%lx\n", LPASS_TLMM_PA);
++		IOSleep(50);
++		lpass_tlmm_va = ml_io_map(LPASS_TLMM_PA, LPASS_TLMM_SZ);
++		if (lpass_tlmm_va == 0) {
++			printf("veux_spk: ml_io_map LPASS TLMM failed\n");
++			return ENOMEM;
++		}
++		lpass_tlmm_mux_i2s();
++	} else {
++		printf("veux_spk: [stage 5] LPASS TLMM skipped (veuxspkskip_tlmm=1)\n");
++	}
++	if (cfg_stage <= 5u) {
++		printf("veux_spk: stopping at stage %u\n", cfg_stage);
++		return ECANCELED;
 +	}
 +	return 0;
 +}
@@ -1083,13 +1127,21 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	below_dirty = false;
 +	lck_mtx_unlock(&spk_lock);
 +
++	printf("veux_spk: [stage 6] calling port_start(bclk=%u bits=%u)\n", cfg_bclk_hz, cfg_bit_width);
++	IOSleep(50);
 +	err = veux_audio_apr_port_start(cfg_bclk_hz, cfg_bit_width);
 +	if (err != 0) {
 +		printf("veux_spk: port_start failed (%d)\n", err);
 +		return err;
 +	}
 +	port_active = true;
++	if (cfg_stage == 6u) {
++		printf("veux_spk: stopping at stage 6\n");
++		return ECANCELED;
++	}
 +
++	printf("veux_spk: [stage 7] powering up AW88261\n");
++	IOSleep(50);
 +	for (i = 0; i < AW_NUM_SPK; i++) {
 +		if (aw_present[i]) {
 +			if (aw_power_up_one(i, cfg_bclk_hz, cfg_bit_width, below) == 0) {
@@ -1102,7 +1154,13 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +		port_active = false;
 +		return EIO;
 +	}
++	if (cfg_stage == 7u) {
++		printf("veux_spk: stopping at stage 7\n");
++		return ECANCELED;
++	}
 +
++	printf("veux_spk: [stage 8] calling stream_open(bits=%u)\n", cfg_bit_width);
++	IOSleep(50);
 +	err = veux_audio_apr_stream_open(cfg_bit_width);
 +	if (err != 0) {
 +		printf("veux_spk: stream_open failed (%d)\n", err);
@@ -1112,6 +1170,10 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +		return err;
 +	}
 +	stream_active = true;
++	if (cfg_stage == 8u) {
++		printf("veux_spk: stopping at stage 8\n");
++		return ECANCELED;
++	}
 +	return 0;
 +}
 +
@@ -1140,6 +1202,7 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +
 +	err = start_playback_pipeline();
 +	if (err != 0) {
++		stop_playback_pipeline();
 +		return;
 +	}
 +
@@ -1492,14 +1555,16 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	(void)PE_parse_boot_argn("veuxspkshift", &cfg_shift, sizeof(cfg_shift));
 +	(void)PE_parse_boot_argn("veuxspkforce", &cfg_force, sizeof(cfg_force));
 +	(void)PE_parse_boot_argn("veuxspkmacro", &cfg_macro, sizeof(cfg_macro));
++	(void)PE_parse_boot_argn("veuxspkstage", &cfg_stage, sizeof(cfg_stage));
++	(void)PE_parse_boot_argn("veuxspkskip_tlmm", &cfg_skip_tlmm, sizeof(cfg_skip_tlmm));
 +	(void)PE_parse_boot_argn("veuxspkwait", &cfg_apr_wait_ms, sizeof(cfg_apr_wait_ms));
 +	if (PE_parse_boot_argn("veuxspkvol", &cur_below, sizeof(cur_below)) &&
 +	    cur_below > AW_MUTE_VOL_BELOW) {
 +		cur_below = AW_MUTE_VOL_BELOW;
 +	}
 +
-+	printf("veux_spk: starting mode=%u bclk=%u bits=%u shift=%u force=%u macro=%u wait=%u below=%u\n",
-+	    mode, cfg_bclk_hz, cfg_bit_width, cfg_shift, cfg_force, cfg_macro, cfg_apr_wait_ms, cur_below);
++	printf("veux_spk: starting mode=%u bclk=%u bits=%u shift=%u force=%u macro=%u stage=%u skip_tlmm=%u wait=%u below=%u\n",
++	    mode, cfg_bclk_hz, cfg_bit_width, cfg_shift, cfg_force, cfg_macro, cfg_stage, cfg_skip_tlmm, cfg_apr_wait_ms, cur_below);
 +
 +	if (kernel_thread_start(speaker_thread, (void *)(uintptr_t)mode, &th) == KERN_SUCCESS) {
 +		thread_deallocate(th);
