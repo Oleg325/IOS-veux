@@ -327,7 +327,7 @@ diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
 diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 --- a/bsd/dev/veux_speaker.c
 +++ b/bsd/dev/veux_speaker.c
-@@ -1,90 +1,1121 @@
+@@ -1,90 +1,1123 @@
  /*
 - * veux speakers, step 1: who is on the amplifiers' I2C bus. Read only. Boot-arg veuxspk=1.
 + * veux_speaker.c - SM6375 / veux AW88261 stereo speaker driver
@@ -503,6 +503,7 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +static uint32_t cfg_shift = 1u;
 +static uint32_t cfg_force = 0u;
 +static uint32_t cfg_macro = 0u;
++static uint32_t cfg_apr_wait_ms = 240000u;
 +static uint32_t cur_below = AW_DEFAULT_BELOW;
 +
 +static uint32_t dcodec_client_handle;
@@ -981,7 +982,7 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	uint32_t i, found = 0;
 +	int err;
 +
-+	while (!veux_apr_up() && waited < 45000u) {
++	while (!veux_apr_up() && waited < cfg_apr_wait_ms) {
 +		IOSleep(250);
 +		waited += 250u;
 +	}
@@ -1491,13 +1492,14 @@ diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
 +	(void)PE_parse_boot_argn("veuxspkshift", &cfg_shift, sizeof(cfg_shift));
 +	(void)PE_parse_boot_argn("veuxspkforce", &cfg_force, sizeof(cfg_force));
 +	(void)PE_parse_boot_argn("veuxspkmacro", &cfg_macro, sizeof(cfg_macro));
++	(void)PE_parse_boot_argn("veuxspkwait", &cfg_apr_wait_ms, sizeof(cfg_apr_wait_ms));
 +	if (PE_parse_boot_argn("veuxspkvol", &cur_below, sizeof(cur_below)) &&
 +	    cur_below > AW_MUTE_VOL_BELOW) {
 +		cur_below = AW_MUTE_VOL_BELOW;
 +	}
 +
-+	printf("veux_spk: starting mode=%u bclk=%u bits=%u shift=%u force=%u macro=%u below=%u\n",
-+	    mode, cfg_bclk_hz, cfg_bit_width, cfg_shift, cfg_force, cfg_macro, cur_below);
++	printf("veux_spk: starting mode=%u bclk=%u bits=%u shift=%u force=%u macro=%u wait=%u below=%u\n",
++	    mode, cfg_bclk_hz, cfg_bit_width, cfg_shift, cfg_force, cfg_macro, cfg_apr_wait_ms, cur_below);
 +
 +	if (kernel_thread_start(speaker_thread, (void *)(uintptr_t)mode, &th) == KERN_SUCCESS) {
 +		thread_deallocate(th);
