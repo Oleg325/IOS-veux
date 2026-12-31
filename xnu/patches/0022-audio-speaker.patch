@@ -1,0 +1,2368 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -126,7 +126,8 @@
+ bsd/dev/topaz_sta.c		standard
+ bsd/dev/veux_fat.c			standard
+ bsd/dev/veux_haptic.c			standard
+ bsd/dev/veux_speaker.c			standard
++bsd/dev/veux_audio_apr.c		standard
+ bsd/dev/veux_rpmglink.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+diff --git a/bsd/dev/veux_gauge.c b/bsd/dev/veux_gauge.c
+--- a/bsd/dev/veux_gauge.c
++++ b/bsd/dev/veux_gauge.c
+@@ -20,6 +20,7 @@ int veux_charger_read(uint8_t reg, uint8_t *out);
+ int veux_charger_write(uint8_t reg, uint8_t val);
+ int veux_i2c_scan(uint32_t sda_pin, uint32_t scl_pin, uint8_t *found, unsigned max);
+ int veux_i2c_read16(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint16_t *val);
++int veux_i2c_write16(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint16_t val);
+ void veux_i2c_bus_lock(void);
+ void veux_i2c_bus_unlock(void);
+ int veux_i2c_read(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint8_t *out);
+@@ -445,6 +446,36 @@ veux_i2c_read16(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, u
+ 	return err;
+ }
+ 
++/*
++ * Write a 16-bit big-endian register (AW88261 smart speaker amplifiers on GPIO 4/5).
++ * Serialized with the gauge's lock so it never collides with charger or gauge reads.
++ */
++int
++veux_i2c_write16(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint16_t val)
++{
++	if (!gauge_lock || sda_pin >= 48 || scl_pin >= 48) {
++		return ENXIO;
++	}
++	IOLockLock(gauge_lock);
++	bus_select(sda_pin, scl_pin);
++	int err = 0;
++	gauge_stuck = false;
++	start();
++	if (!wbyte((uint8_t)(addr << 1))) {
++		err = ENXIO;
++	} else if (!wbyte(reg) || !wbyte((uint8_t)(val >> 8)) || !wbyte((uint8_t)(val & 0xffu))) {
++		err = EIO;
++	}
++	stop();
++	if (gauge_stuck) {
++		err = ETIMEDOUT;
++		recover();
++	}
++	bus_restore();
++	IOLockUnlock(gauge_lock);
++	return err;
++}
++
+ /*
+  * Addresses 0x08..0x77 that acknowledge an address-only write (nothing is written).
+  * Leaves the two pins as GPIO inputs with pull-up. Returns how many were found, or
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+--- a/bsd/dev/veux_smem.c
++++ b/bsd/dev/veux_smem.c
+@@ -12,6 +12,7 @@
+ #include <machine/machine_routines.h>
+ #include <kern/thread.h>
+ #include <pexpert/pexpert.h>
++#include <kern/locks.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void veux_smem_dump(const char *when);
+@@ -485,6 +486,8 @@ struct gl_edge {
+ };
+ static struct gl_edge gl_edges[2], *glc;
+ #define gl (*glc)
++static LCK_GRP_DECLARE(gl_tx_grp, "veux_glink_tx");
++static LCK_MTX_DECLARE(gl_tx_lock, &gl_tx_grp);
+ 
+ static void
+ sm_rd(uint32_t off, void *dst, uint32_t n)
+@@ -536,25 +539,25 @@ gl_rx_advance(uint32_t n)
+ }
+ 
+ static uint32_t
+-gl_tx_put(uint32_t head, const void *src, uint32_t n)
++gl_tx_put_edge(struct gl_edge *e, uint32_t head, const void *src, uint32_t n)
+ {
+ 	uint32_t n1 = n < GL_TX_SIZE - head ? n : GL_TX_SIZE - head;
+-	sm_wr(gl.tx + head, src, n1);
++	sm_wr(e->tx + head, src, n1);
+ 	if (n > n1) {
+-		sm_wr(gl.tx, (const uint8_t *)src + n1, n - n1);
++		sm_wr(e->tx, (const uint8_t *)src + n1, n - n1);
+ 	}
+ 	head += n;
+ 	return head >= GL_TX_SIZE ? head - GL_TX_SIZE : head;
+ }
+ 
+ static bool
+-gl_tx(const void *hdr, uint32_t hlen, const void *data, uint32_t dlen)
++gl_tx_edge_locked(struct gl_edge *e, const void *hdr, uint32_t hlen, const void *data, uint32_t dlen)
+ {
+ 	uint32_t head = 0, tail = 0, avail = 0;
+ 	int n;
+ 	for (n = 0; n < 1000; n++) {
+-		head = rd32(gl.desc + 4);
+-		tail = rd32(gl.desc + 0);
++		head = rd32(e->desc + 4);
++		tail = rd32(e->desc + 0);
+ 		avail = tail <= head ? GL_TX_SIZE - head + tail : tail - head;
+ 		avail = avail < 16 ? 0 : avail - 16;
+ 		if (avail >= ((hlen + dlen + 7) & ~7u)) {
+@@ -566,21 +569,30 @@ gl_tx(const void *hdr, uint32_t hlen, const void *data, uint32_t dlen)
+ 		printf("VEUX GLINK: TX FIFO full (head %#x tail %#x)\n", head, tail);
+ 		return false;
+ 	}
+-	head = gl_tx_put(head, hdr, hlen);
++	head = gl_tx_put_edge(e, head, hdr, hlen);
+ 	if (dlen) {
+-		head = gl_tx_put(head, data, dlen);
++		head = gl_tx_put_edge(e, head, data, dlen);
+ 	}
+ 	head = (head + 7) & ~7u;
+ 	if (head >= GL_TX_SIZE) {
+ 		head -= GL_TX_SIZE;
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	wr32(gl.desc + 4, head);
+-	ipcc_kick(gl.client, 0);
+-	gl.tx_msgs++;
++	wr32(e->desc + 4, head);
++	ipcc_kick(e->client, 0);
++	e->tx_msgs++;
+ 	return true;
+ }
+ 
++static bool
++gl_tx(const void *hdr, uint32_t hlen, const void *data, uint32_t dlen)
++{
++	lck_mtx_lock(&gl_tx_lock);
++	bool ok = gl_tx_edge_locked(glc, hdr, hlen, data, dlen);
++	lck_mtx_unlock(&gl_tx_lock);
++	return ok;
++}
++
+ static void
+ gl_cmd(uint16_t cmd, uint16_t p1, uint32_t p2)
+ {
+@@ -2225,8 +2237,14 @@ qrtr_rx(const uint8_t *p, uint32_t len)
+  */
+ #define APR_LCID	2
+ #define APR_HDR_SIZE	20u
++extern void veux_audio_apr_rx(const void *pkt, uint32_t len);
++bool veux_apr_up(void);
++int veux_apr_tx(const void *data, uint32_t len);
++
+ static struct {
+ 	int on;                 /* -1: not read yet */
++	bool spk_mode;          /* true when veuxspk >= 2 */
++	struct gl_edge *edge;   /* ADSP gl_edge once apr_audio_svc opens */
+ 	uint32_t rcid;
+ 	bool remote_open, open_sent, open_acked, asked;
+ 	struct { uint32_t id, size; bool used; } ri[16];
+@@ -2240,13 +2258,59 @@ static bool
+ apr_enabled(void)
+ {
+ 	if (apr.on < 0) {
+-		int v = 0;
++		int v = 0, s = 0;
+ 		(void)PE_parse_boot_argn("veuxaudio", &v, sizeof(v));
+-		apr.on = v ? 1 : 0;
++		(void)PE_parse_boot_argn("veuxspk", &s, sizeof(s));
++		apr.spk_mode = (s >= 2);
++		apr.on = (v || s >= 2) ? 1 : 0;
+ 	}
+ 	return apr.on == 1 && strcmp(gl.label, "adsp") == 0;
+ }
+ 
++bool
++veux_apr_up(void)
++{
++	lck_mtx_lock(&gl_tx_lock);
++	bool up = (apr.edge != NULL && apr.remote_open && apr.open_acked && apr.ri_count > 0);
++	lck_mtx_unlock(&gl_tx_lock);
++	return up;
++}
++
++int
++veux_apr_tx(const void *data, uint32_t len)
++{
++	if (data == NULL || len == 0 || len > 4096u) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&gl_tx_lock);
++	if (apr.edge == NULL || !apr.remote_open || !apr.open_acked) {
++		lck_mtx_unlock(&gl_tx_lock);
++		return ENXIO;
++	}
++	unsigned i;
++	for (i = 0; i < apr.ri_count; i++) {
++		if (!apr.ri[i].used && apr.ri[i].size >= len) {
++			break;
++		}
++	}
++	if (i == apr.ri_count) {
++		struct gl_msg req = { 7, APR_LCID, len };
++		(void)gl_tx_edge_locked(apr.edge, &req, sizeof(req), NULL, 0);
++		lck_mtx_unlock(&gl_tx_lock);
++		return EAGAIN;
++	}
++	struct { struct gl_msg m; uint32_t chunk, left; } __attribute__((packed)) h = {
++		{ 9, APR_LCID, apr.ri[i].id }, len, 0
++	};
++	apr.ri[i].used = true;
++	bool ok = gl_tx_edge_locked(apr.edge, &h, sizeof(h), data, len);
++	if (!ok) {
++		apr.ri[i].used = false;
++	}
++	lck_mtx_unlock(&gl_tx_lock);
++	return ok ? 0 : EIO;
++}
++
+ static void
+ apr_intents(uint32_t count, uint32_t size)
+ {
+@@ -2265,20 +2329,7 @@ apr_intents(uint32_t count, uint32_t size)
+ static bool
+ apr_send(const void *data, uint32_t len)
+ {
+-	unsigned i;
+-	for (i = 0; i < apr.ri_count; i++) {
+-		if (!apr.ri[i].used && apr.ri[i].size >= len) {
+-			break;
+-		}
+-	}
+-	if (i == apr.ri_count) {
+-		gl_cmd(7, APR_LCID, len);
+-		printf("VEUX APR: no free DSP intent for %u bytes: asked for one\n", len);
+-		return false;
+-	}
+-	struct { struct gl_msg m; uint32_t chunk, left; } __attribute__((packed)) h = { { 9, APR_LCID, apr.ri[i].id }, len, 0 };
+-	apr.ri[i].used = true;
+-	return gl_tx(&h, sizeof(h), data, len);
++	return veux_apr_tx(data, len) == 0;
+ }
+ 
+ /* An APR command to the ADSP (domain 4) from APPS (domain 5): a sequenced command, 20-byte header, then the payload. */
+@@ -2315,7 +2366,7 @@ apr_cmd(uint8_t svc, uint16_t dest_port, uint32_t opcode, const void *payload, u
+ static void
+ apr_maybe_ask(void)
+ {
+-	if (apr.asked || !apr.open_acked || !apr.remote_open || apr.ri_count == 0) {
++	if (apr.spk_mode || apr.asked || !apr.open_acked || !apr.remote_open || apr.ri_count == 0) {
+ 		return;
+ 	}
+ 	apr.asked = true;
+@@ -2325,6 +2376,10 @@ apr_maybe_ask(void)
+ static void
+ apr_rx(const uint8_t *p, uint32_t len)
+ {
++	if (apr.spk_mode) {
++		veux_audio_apr_rx(p, len);
++		return;
++	}
+ 	if (len < APR_HDR_SIZE) {
+ 		printf("VEUX APR: <- %u bytes, too short\n", len);
+ 		return;
+@@ -2397,8 +2452,11 @@ gl_rx_one(void)
+ 				gl_open();
+ 			}
+ 		} else if (strcmp(name, "apr_audio_svc") == 0 && apr_enabled()) {
++			lck_mtx_lock(&gl_tx_lock);
++			apr.edge = glc;
+ 			apr.rcid = m.p1;
+ 			apr.remote_open = true;
++			lck_mtx_unlock(&gl_tx_lock);
+ 			gl_cmd(4, (uint16_t)apr.rcid, 0);
+ 			if (!apr.open_sent) {
+ 				struct { struct gl_msg m; char name[16]; } __attribute__((packed)) req = { { 2, APR_LCID, 14 },
+@@ -2416,7 +2474,9 @@ gl_rx_one(void)
+ 		if (m.p1 == GL_LCID) {
+ 			gl.open_acked = true;
+ 		} else if (m.p1 == APR_LCID && apr_enabled()) {
++			lck_mtx_lock(&gl_tx_lock);
+ 			apr.open_acked = true;
++			lck_mtx_unlock(&gl_tx_lock);
+ 			apr_intents(4, 4096);
+ 			apr_maybe_ask();
+ 		}
+@@ -2447,11 +2507,15 @@ gl_rx_one(void)
+ 				gl.ri[gl.ri_count].id = pair[1];
+ 				gl.ri[gl.ri_count].used = false;
+ 				gl.ri_count++;
+-			} else if (apr.remote_open && m.p1 == apr.rcid && apr.ri_count < 16 && apr_enabled()) {
+-				apr.ri[apr.ri_count].size = pair[0];
+-				apr.ri[apr.ri_count].id = pair[1];
+-				apr.ri[apr.ri_count].used = false;
+-				apr.ri_count++;
++			} else if (apr.remote_open && m.p1 == apr.rcid && apr_enabled()) {
++				lck_mtx_lock(&gl_tx_lock);
++				if (apr.ri_count < 16) {
++					apr.ri[apr.ri_count].size = pair[0];
++					apr.ri[apr.ri_count].id = pair[1];
++					apr.ri[apr.ri_count].used = false;
++					apr.ri_count++;
++				}
++				lck_mtx_unlock(&gl_tx_lock);
+ 			}
+ 		}
+ 		gl_rx_advance(n);
+@@ -2464,6 +2528,7 @@ gl_rx_one(void)
+ 	case 14:	/* RX_DONE_W_REUSE */
+ 		gl_rx_advance(8);
+ 		if (apr.remote_open && m.p1 == apr.rcid && m.p1 != gl.rcid && apr_enabled()) {
++			lck_mtx_lock(&gl_tx_lock);
+ 			for (unsigned i = 0; i < apr.ri_count; i++) {
+ 				if (apr.ri[i].id == m.p2) {
+ 					if (m.cmd == 14) {
+@@ -2474,6 +2539,7 @@ gl_rx_one(void)
+ 					break;
+ 				}
+ 			}
++			lck_mtx_unlock(&gl_tx_lock);
+ 			break;
+ 		}
+ 		for (unsigned i = 0; i < gl.ri_count; i++) {
+diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
+--- a/bsd/dev/veux_speaker.c
++++ b/bsd/dev/veux_speaker.c
+@@ -1,90 +1,1116 @@
+ /*
+- * veux speakers, step 1: who is on the amplifiers' I2C bus. Read only. Boot-arg veuxspk=1.
++ * veux_speaker.c - SM6375 / veux AW88261 stereo speaker driver
+  *
+- * The phone's Android device tree (qupv3_se10, i2c@4c90000; its pinctrl-0 qupv3_se10_i2c_active:
+- * gpio4 SDA, gpio5 SCL, pull-up) lists two speaker amplifier pairs, of which a unit has one: Awinic AW88261 "smart PA" at 0x34 and 0x35
+- * (sound-channel 0 and 1), or FourSemi FS19xx at 0x36 and 0x37 (reset gpio12 and gpio11). Android's
+- * mixer paths for this board (sku "holi") feed them from the audio DSP's secondary MI2S port.
+- * This step: 15 s after boot, through veux_gauge.c's software I2C (this is the charger's bus), a scan
+- * of every address (an address byte and a STOP: nothing is written), then, where an amplifier
+- * answers, its 16-bit register 0x00 (AW88261: chip id 0x2113) and 0x03 (FS19xx: device id). The
+- * reset pins are not touched. Logged "VEUX SPK:".
++ * Boot-arg veuxspk:
++ *   0: disabled (default)
++ *   1: read-only I2C scan on TLMM GPIO 4/5
++ *   2: one-shot safe bring-up + 2 s 1 kHz stereo sine test tone + teardown
++ *   3: persistent /dev/veux-audio char device backed by CoreAudio HAL
+  */
++
+ #include <pexpert/arm64/board_config.h>
+ #if defined(ARM64_BOARD_CONFIG_VEUX)
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <kern/thread.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/locks.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/conf.h>
+ #include <sys/errno.h>
++#include <sys/ioctl.h>
+ #include <sys/uio.h>
+ #include <miscfs/devfs/devfs.h>
+-#include <kern/clock.h>
+-#include <kern/sched_prim.h>
+ #include <mach/mach_time.h>
++#include <machine/machine_routines.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
+ 
+-extern void IOSleep(unsigned int milliseconds);
+-extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+-extern void thread_deallocate(thread_t);
+-extern kern_return_t thread_terminate(thread_t);
++#include "veux_audio_apr.h"
++
++extern void IOSleep(unsigned int ms);
++extern kern_return_t kernel_thread_start(thread_continue_t continuation,
++    void *parameter, thread_t *new_thread);
++extern void thread_deallocate(thread_t thread);
++extern kern_return_t thread_terminate(thread_t thread);
+ void veux_speaker_start(void);
+ 
+-int veux_i2c_scan(uint32_t sda_pin, uint32_t scl_pin, uint8_t *found, unsigned max);
+-int veux_i2c_read16(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint16_t *val);
++extern int veux_i2c_scan(uint32_t sda_pin, uint32_t scl_pin, uint8_t *found, unsigned max);
++extern int veux_i2c_read16(uint32_t sda_pin, uint32_t scl_pin,
++    uint8_t addr, uint8_t reg, uint16_t *out);
++extern int veux_i2c_write16(uint32_t sda_pin, uint32_t scl_pin,
++    uint8_t addr, uint8_t reg, uint16_t val);
+ 
+-/*
+- * The bus is the charger's (bq25890 at 0x6a, read by veux_gauge.c, GPIO 4/5): k42/k43 probed GPIO
+- * 25/26 by mistake (another node's pins) and found nothing. Everything here goes through the gauge
+- * driver's software I2C and its lock, so this never meets the charger's reads.
+- */
+-#define SDA		4
+-#define SCL		5
++extern bool veux_smmu_identity(uint32_t sid, uint32_t mask, const char *who);
++extern bool veux_apr_up(void);
++
++#define SDA                     4u
++#define SCL                     5u
++
++#define AW_NUM_SPK              2u
++#define AW_ADDR_L               0x34u
++#define AW_ADDR_R               0x35u
++#define AW_CHIP_ID              0x2113u
++
++#define AW_REG_ID               0x00u
++#define AW_REG_SYSST            0x01u
++#define AW_REG_SYSINT           0x02u
++#define AW_REG_SYSINTM          0x03u
++#define AW_REG_SYSCTRL          0x04u
++#define AW_REG_SYSCTRL2         0x05u
++#define AW_REG_I2SCTRL1         0x06u
++#define AW_REG_I2SCTRL2         0x07u
++#define AW_REG_I2SCTRL3         0x08u
++#define AW_REG_I2SCFG1          0x13u
++#define AW_REG_DBGCTRL          0x14u
++#define AW_REG_VBAT             0x21u
++#define AW_REG_TEMP             0x22u
++#define AW_REG_VSNTM1           0x50u
++#define AW_REG_PLLCTRL1         0x54u
++
++#define AW_SOFT_RESET           0x55aau
++#define AW_PLL_CHECK            0x0011u
++
++#define AW_SC_PWDN              (1u << 0)
++#define AW_SC_AMPPD             (1u << 1)
++#define AW_SC_HMUTE             (1u << 8)
++#define AW_SC_ULS_HMUTE         (1u << 14)
++#define AW_SC_SAFE_MASK         (AW_SC_PWDN | AW_SC_AMPPD | AW_SC_HMUTE | AW_SC_ULS_HMUTE)
++
++#define AW_I2SCFG1_TXEN         (1u << 6)
++#define AW_MUTE_VOL_BELOW       720u
++#define AW_DEFAULT_BELOW        144u /* -18 dB */
++
++#define LPASS_TLMM_PA           0x0a7c0000ul
++#define LPASS_TLMM_SZ           0x20000ul
++#define LPASS_TLMM_CFG_OFF      0x0u
++#define LPASS_TLMM_IO_OFF       0x4u
++
++#define AUDIO_SMMU_SID          0xa1u
++
++#define SHM_REGIONS             8u
++#define SHM_REGION_SZ           4096u
++#define SHM_TOTAL_SZ            (SHM_REGIONS * SHM_REGION_SZ)
++
++#define FRAME_BYTES             4u
++#define CHUNK_FRAMES            960u /* 20 ms at 48 kHz */
++#define CHUNK_BYTES             (CHUNK_FRAMES * FRAME_BYTES) /* 3840 */
++#define MAX_IN_FLIGHT           4u
++
++#define TONE_AMP                1500
++#define TONE_CHUNKS             100u /* 2 s at 20 ms/chunk */
++
++#define RING_FRAMES             24000u /* 500 ms at 48 kHz */
++#define RING_BYTES              (RING_FRAMES * FRAME_BYTES)
++
++#define ACF_MAX_SIZE            16384u
++#define ACF_MAX_REGS            128u
++#define ACF_MAGIC               0x0a15f908u
++
++#define SILENCE_STOP_MS         1500u
++
++struct veux_audio_acf {
++	uint32_t len;
++	uint32_t pad;
++	uint64_t ptr;
++};
++
++#define VEUX_AUDIO_IOC_SET_ACF   _IOW('V', 1, struct veux_audio_acf)
++#define VEUX_AUDIO_IOC_SET_BELOW _IOW('V', 2, uint32_t)
++
++struct aw_reg_pair {
++	uint16_t reg;
++	uint16_t val;
++};
++
++/* 48-sample 1 kHz sine wave at 48 kHz, amplitude 1500 / 32767 */
++static const int16_t sine48[48] = {
++	    0,   196,   388,   574,   750,   913,  1061,  1190,
++	 1299,  1386,  1449,  1487,  1500,  1487,  1449,  1386,
++	 1299,  1190,  1061,   913,   750,   574,   388,   196,
++	    0,  -196,  -388,  -574,  -750,  -913, -1061, -1190,
++	-1299, -1386, -1449, -1487, -1500, -1487, -1449, -1386,
++	-1299, -1190, -1061,  -913,  -750,  -574,  -388,  -196
++};
++
++static const uint8_t aw_addrs[AW_NUM_SPK] = { AW_ADDR_L, AW_ADDR_R };
++
++static LCK_GRP_DECLARE(spk_grp, "veux_spk");
++static LCK_MTX_DECLARE(spk_lock, &spk_grp);
++
++static uint64_t shm_cpu_pa;
++static vm_offset_t lpass_tlmm_va;
++static uint32_t cfg_bclk_hz = 1536000u;
++static uint16_t cfg_bit_width = 16u;
++static uint32_t cfg_shift = 1u;
++static uint32_t cfg_force = 0u;
++static uint32_t cfg_macro = 0u;
++static uint32_t cur_below = AW_DEFAULT_BELOW;
++
++static uint32_t dcodec_client_handle;
++static uint32_t macro_client_handle;
++static bool dcodec_voted;
++static bool macro_voted;
++static bool aw_present[AW_NUM_SPK];
++static bool stream_active;
++static bool port_active;
++
++static uint32_t region_busy_mask;
++static uint32_t wr_done_cnt;
++static uint32_t last_wr_status;
++static uint32_t wr_err_cnt;
++static int wr_wait_chan;
++
++static uint8_t acf_buf[ACF_MAX_SIZE];
++static struct aw_reg_pair acf_regs[AW_NUM_SPK][ACF_MAX_REGS];
++static uint32_t acf_count[AW_NUM_SPK];
++
++static uint8_t ring_buf[RING_BYTES];
++static uint32_t ring_rd;
++static uint32_t ring_wr;
++static uint32_t ring_used;
++static int ring_wait_chan;
++static bool below_dirty;
++
++static uint32_t
++rd_u16_le(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8);
++}
++
++static uint32_t
++rd_u32_le(const uint8_t *p)
++{
++	return (uint32_t)p[0] |
++	       ((uint32_t)p[1] << 8) |
++	       ((uint32_t)p[2] << 16) |
++	       ((uint32_t)p[3] << 24);
++}
++
++static uint16_t
++aw_below_to_vol(uint32_t below)
++{
++	if (below > AW_MUTE_VOL_BELOW) {
++		below = AW_MUTE_VOL_BELOW;
++	}
++	return (uint16_t)(((below / 48u) << 6) | (below % 48u));
++}
++
++static int
++aw_read(uint32_t idx, uint8_t reg, uint16_t *out)
++{
++	return veux_i2c_read16(SDA, SCL, aw_addrs[idx], reg, out);
++}
++
++static int
++aw_write(uint32_t idx, uint8_t reg, uint16_t val)
++{
++	return veux_i2c_write16(SDA, SCL, aw_addrs[idx], reg, val);
++}
++
++static void
++aw_log_status(uint32_t idx, const char *tag)
++{
++	uint16_t sysst = 0, sysint = 0, vbat = 0, temp = 0;
++
++	(void)aw_read(idx, AW_REG_SYSST, &sysst);
++	(void)aw_read(idx, AW_REG_SYSINT, &sysint);
++	(void)aw_read(idx, AW_REG_VBAT, &vbat);
++	(void)aw_read(idx, AW_REG_TEMP, &temp);
++	printf("veux_spk: %s spk%u(0x%02x) SYSST=0x%04x SYSINT=0x%04x VBAT=0x%04x TEMP=0x%04x\n",
++	    tag, idx, aw_addrs[idx], sysst, sysint, vbat, temp);
++}
++
++static void
++aw_set_vol_hw(uint32_t idx, uint32_t below)
++{
++	uint16_t cur = 0;
++	uint16_t vol;
++
++	if (!aw_present[idx]) {
++		return;
++	}
++	if (aw_read(idx, AW_REG_SYSCTRL2, &cur) != 0) {
++		cur = 0;
++	}
++	vol = aw_below_to_vol(below);
++	cur = (uint16_t)((cur & 0xfc00u) | (vol & 0x03ffu));
++	(void)aw_write(idx, AW_REG_SYSCTRL2, cur);
++}
++
++static int
++parse_acf_locked(const uint8_t *buf, uint32_t len)
++{
++	uint32_t ddt_num, ddt_off, i, found = 0;
++
++	if (len < 0x50u || rd_u32_le(buf) != ACF_MAGIC) {
++		printf("veux_spk: ACF bad header (len=%u magic=0x%08x)\n",
++		    len, len >= 4u ? rd_u32_le(buf) : 0u);
++		return EINVAL;
++	}
++	ddt_num = rd_u32_le(buf + 0x38u);
++	ddt_off = rd_u32_le(buf + 0x3cu);
++	if (ddt_num > 256u || ddt_off > len || (ddt_num * 0x40u) > (len - ddt_off)) {
++		printf("veux_spk: ACF bounds invalid (num=%u off=%u len=%u)\n",
++		    ddt_num, ddt_off, len);
++		return EINVAL;
++	}
++
++	acf_count[0] = 0;
++	acf_count[1] = 0;
++
++	for (i = 0; i < ddt_num; i++) {
++		const uint8_t *e = buf + ddt_off + i * 0x40u;
++		uint32_t dev_index = rd_u16_le(e + 20u);
++		uint32_t dev_profile = rd_u16_le(e + 26u);
++		uint32_t data_type = rd_u32_le(e + 28u);
++		uint32_t data_size = rd_u32_le(e + 32u);
++		uint32_t data_off = rd_u32_le(e + 36u);
++		uint32_t plen, pairs_off, npairs, j;
++		const uint8_t *d;
++
++		if (data_type != 4u || dev_profile != 0u || dev_index >= AW_NUM_SPK) {
++			continue;
++		}
++		if (data_size < 24u || data_off > len || data_size > (len - data_off)) {
++			continue;
++		}
++		d = buf + data_off;
++		plen = rd_u32_le(d + 16u);
++		if (plen < 4u || (plen & 3u) != 0u || plen > (data_size - 20u)) {
++			continue;
++		}
++		pairs_off = data_size - plen;
++		if (pairs_off < 24u) {
++			continue;
++		}
++		npairs = plen / 4u;
++		if (npairs > ACF_MAX_REGS) {
++			npairs = ACF_MAX_REGS;
++		}
++		for (j = 0; j < npairs; j++) {
++			acf_regs[dev_index][j].reg = (uint16_t)rd_u16_le(d + pairs_off + j * 4u);
++			acf_regs[dev_index][j].val = (uint16_t)rd_u16_le(d + pairs_off + j * 4u + 2u);
++		}
++		acf_count[dev_index] = npairs;
++		found++;
++		printf("veux_spk: ACF loaded spk%u prof=0 regs=%u\n", dev_index, npairs);
++	}
++
++	if (found == 0u) {
++		printf("veux_spk: ACF contained no matching prof=0 entries\n");
++		return ENOENT;
++	}
++	return 0;
++}
++
++static uint16_t
++build_i2sctrl1(uint16_t base, uint32_t bclk_hz, uint16_t bit_width)
++{
++	uint16_t sr = 9u; /* 48 kHz */
++	uint16_t bck = (bclk_hz >= 3072000u) ? 2u : ((bclk_hz >= 2304000u) ? 1u : 0u);
++	uint16_t fs = (bit_width >= 32u) ? 3u :
++	    ((bit_width >= 24u) ? 2u : ((bit_width >= 20u) ? 1u : 0u));
++
++	return (uint16_t)((base & 0xff00u) | (sr & 0x0fu) |
++	       ((bck & 0x03u) << 4) | ((fs & 0x03u) << 6));
++}
++
++static int
++aw_power_up_one(uint32_t idx, uint32_t bclk_hz, uint16_t bit_width, uint32_t below)
++{
++	struct aw_reg_pair local_regs[ACF_MAX_REGS];
++	uint32_t local_cnt = 0;
++	uint16_t sysctrl = AW_SC_SAFE_MASK;
++	uint16_t i2s1 = (idx == 0u) ? 0x38e9u : 0x34e9u;
++	uint16_t dummy = 0;
++	uint16_t sysst = 0;
++	uint32_t i;
++	int err;
++
++	if (!aw_present[idx]) {
++		return 0;
++	}
++
++	lck_mtx_lock(&spk_lock);
++	local_cnt = acf_count[idx];
++	if (local_cnt > 0u) {
++		memcpy(local_regs, acf_regs[idx], local_cnt * sizeof(local_regs[0]));
++	}
++	lck_mtx_unlock(&spk_lock);
++
++	err = aw_write(idx, AW_REG_ID, AW_SOFT_RESET);
++	if (err != 0) {
++		printf("veux_spk: spk%u soft reset failed (%d)\n", idx, err);
++		return err;
++	}
++	IOSleep(2);
++
++	(void)aw_read(idx, AW_REG_SYSINT, &dummy);
++	(void)aw_read(idx, AW_REG_SYSINT, &dummy);
++	(void)aw_write(idx, AW_REG_SYSCTRL, AW_SC_SAFE_MASK);
++
++	if (local_cnt > 0u) {
++		for (i = 0; i < local_cnt; i++) {
++			uint8_t reg = (uint8_t)(local_regs[i].reg & 0xffu);
++			uint16_t val = local_regs[i].val;
++
++			if (reg == AW_REG_ID || reg == AW_REG_VSNTM1) {
++				continue;
++			}
++			if (reg == AW_REG_SYSCTRL) {
++				val |= AW_SC_SAFE_MASK;
++				sysctrl = val;
++			} else if (reg == AW_REG_I2SCFG1) {
++				val &= (uint16_t)~AW_I2SCFG1_TXEN;
++			} else if (reg == AW_REG_I2SCTRL1) {
++				i2s1 = val;
++			} else if (reg == AW_REG_SYSCTRL2) {
++				continue;
++			}
++			(void)aw_write(idx, reg, val);
++		}
++	} else {
++		(void)aw_write(idx, AW_REG_I2SCTRL2, 0x0010u);
++		(void)aw_write(idx, AW_REG_I2SCTRL3, (idx == 0u) ? 0x0077u : 0x0076u);
++		(void)aw_write(idx, AW_REG_I2SCFG1, 0x2102u);
++		(void)aw_write(idx, AW_REG_DBGCTRL, 0xc003u);
++		(void)aw_write(idx, AW_REG_PLLCTRL1, 0x1748u);
++	}
++
++	i2s1 = build_i2sctrl1(i2s1, bclk_hz, bit_width);
++	(void)aw_write(idx, AW_REG_I2SCTRL1, i2s1);
++	(void)aw_write(idx, AW_REG_I2SCTRL2, 0x0010u);
++	aw_set_vol_hw(idx, below);
++
++	/* Clear PWDN and wait for PLL lock */
++	sysctrl &= (uint16_t)~AW_SC_PWDN;
++	sysctrl |= (uint16_t)(AW_SC_AMPPD | AW_SC_HMUTE | AW_SC_ULS_HMUTE);
++	(void)aw_write(idx, AW_REG_SYSCTRL, sysctrl);
++
++	for (i = 0; i < 50u; i++) {
++		IOSleep(2);
++		if (aw_read(idx, AW_REG_SYSST, &sysst) == 0 &&
++		    (sysst & AW_PLL_CHECK) == AW_PLL_CHECK) {
++			break;
++		}
++	}
++	if ((sysst & AW_PLL_CHECK) != AW_PLL_CHECK) {
++		printf("veux_spk: spk%u PLL wait timeout SYSST=0x%04x\n", idx, sysst);
++		aw_log_status(idx, "pll_timeout");
++		(void)aw_write(idx, AW_REG_SYSCTRL, sysctrl | AW_SC_SAFE_MASK);
++		return ETIMEDOUT;
++	}
++
++	/* Clear AMPPD then unmute */
++	sysctrl &= (uint16_t)~AW_SC_AMPPD;
++	(void)aw_write(idx, AW_REG_SYSCTRL, sysctrl);
++	IOSleep(2);
++	sysctrl &= (uint16_t)~(AW_SC_HMUTE | AW_SC_ULS_HMUTE);
++	(void)aw_write(idx, AW_REG_SYSCTRL, sysctrl);
++
++	printf("veux_spk: spk%u powered up (i2s1=0x%04x below=%u SYSST=0x%04x)\n",
++	    idx, i2s1, below, sysst);
++	return 0;
++}
++
++static void
++aw_power_down_one(uint32_t idx)
++{
++	uint16_t sysctrl = 0;
++
++	if (!aw_present[idx]) {
++		return;
++	}
++	if (aw_read(idx, AW_REG_SYSCTRL, &sysctrl) != 0) {
++		sysctrl = 0;
++	}
++	sysctrl |= (uint16_t)(AW_SC_HMUTE | AW_SC_ULS_HMUTE);
++	(void)aw_write(idx, AW_REG_SYSCTRL, sysctrl);
++	IOSleep(2);
++	sysctrl |= AW_SC_AMPPD;
++	(void)aw_write(idx, AW_REG_SYSCTRL, sysctrl);
++	IOSleep(2);
++	sysctrl |= AW_SC_PWDN;
++	(void)aw_write(idx, AW_REG_SYSCTRL, sysctrl);
++}
+ 
+ static void
+-spk_thread(void *arg, wait_result_t wr_)
+-{
+-	(void)arg; (void)wr_;
+-	IOSleep(15000);
+-	uint8_t found[112];
+-	int n = veux_i2c_scan(SDA, SCL, found, sizeof(found));
+-	char list[200];
+-	unsigned len = 0;
+-	list[0] = 0;
+-	for (int i = 0; i < n && len + 6 < sizeof(list); i++) {
+-		len += (unsigned)snprintf(list + len, sizeof(list) - len, " %#x", found[i]);
+-	}
+-	printf("VEUX SPK: %d addresses answer on GPIO 4/5:%s\n", n, n > 0 ? list : " none");
+-	static const uint8_t addrs[] = {0x34, 0x35, 0x36, 0x37};
+-	for (unsigned i = 0; i < sizeof(addrs); i++) {
+-		bool there = false;
+-		for (int k = 0; k < n; k++) {
+-			there |= found[k] == addrs[i];
+-		}
+-		if (!there) {
++aw_power_down_all(void)
++{
++	aw_power_down_one(0u);
++	aw_power_down_one(1u);
++}
++
++static void
++write_done_cb(uint32_t off, uint32_t len, uint32_t status)
++{
++	uint32_t idx;
++
++	(void)len;
++	idx = off / SHM_REGION_SZ;
++	if (idx < SHM_REGIONS) {
++		__atomic_fetch_and(&region_busy_mask, ~(1u << idx), __ATOMIC_RELEASE);
++	}
++	__atomic_fetch_add(&wr_done_cnt, 1u, __ATOMIC_RELAXED);
++	if (status != 0u) {
++		__atomic_store_n(&last_wr_status, status, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&wr_err_cnt, 1u, __ATOMIC_RELAXED);
++	}
++	thread_wakeup((event_t)&wr_wait_chan);
++}
++
++static int
++wait_region_slot(uint32_t *out_idx, uint32_t max_inflight, uint32_t timeout_ms)
++{
++	uint32_t elapsed = 0;
++
++	for (;;) {
++		uint32_t mask = __atomic_load_n(&region_busy_mask, __ATOMIC_ACQUIRE);
++		uint32_t i;
++
++		if ((uint32_t)__builtin_popcount(mask) < max_inflight) {
++			for (i = 0; i < SHM_REGIONS; i++) {
++				uint32_t bit = 1u << i;
++				if ((mask & bit) == 0u) {
++					if ((__atomic_fetch_or(&region_busy_mask, bit, __ATOMIC_ACQ_REL) & bit) == 0u) {
++						*out_idx = i;
++						return 0;
++					}
++					break;
++				}
++			}
+ 			continue;
+ 		}
+-		uint16_t id0 = 0, id3 = 0;
+-		int e0 = veux_i2c_read16(SDA, SCL, addrs[i], 0x00, &id0);
+-		int e3 = veux_i2c_read16(SDA, SCL, addrs[i], 0x03, &id3);
+-		printf("VEUX SPK: %#x: reg 0x00 = %#06x (err %d)%s, reg 0x03 = %#06x (err %d)\n", addrs[i], id0, e0,
+-		    !e0 && id0 == 0x2113 ? " = AW88261" : "", id3, e3);
++		if (elapsed >= timeout_ms) {
++			return ETIMEDOUT;
++		}
++		assert_wait_timeout((event_t)&wr_wait_chan, THREAD_UNINT, 10, 1000 * NSEC_PER_USEC);
++		thread_block(THREAD_CONTINUE_NULL);
++		elapsed += 10u;
++	}
++}
++
++static void
++wait_all_writes_done(uint32_t timeout_ms)
++{
++	uint32_t elapsed = 0;
++
++	while (__atomic_load_n(&region_busy_mask, __ATOMIC_ACQUIRE) != 0u &&
++	       elapsed < timeout_ms) {
++		assert_wait_timeout((event_t)&wr_wait_chan, THREAD_UNINT, 10, 1000 * NSEC_PER_USEC);
++		thread_block(THREAD_CONTINUE_NULL);
++		elapsed += 10u;
++	}
++}
++
++static void
++lpass_tlmm_mux_pin(uint32_t pin, uint32_t func)
++{
++	volatile uint32_t *cfg = (volatile uint32_t *)(lpass_tlmm_va + pin * 0x1000ul + LPASS_TLMM_CFG_OFF);
++	volatile uint32_t *io = (volatile uint32_t *)(lpass_tlmm_va + pin * 0x1000ul + LPASS_TLMM_IO_OFF);
++
++	*cfg = (func << 2) | (3u << 6) | (1u << 9);
++	*io = (1u << 1);
++}
++
++static void
++lpass_tlmm_mux_i2s(void)
++{
++	lpass_tlmm_mux_pin(10u, 1u);
++	lpass_tlmm_mux_pin(11u, 1u);
++	lpass_tlmm_mux_pin(12u, 2u);
++	lpass_tlmm_mux_pin(13u, 2u);
++	__asm__ volatile("dsb sy" ::: "memory");
++	printf("veux_spk: LPASS TLMM pins 10-13 muxed\n");
++}
++
++static int
++init_shm_dma(void)
++{
++	vm_offset_t va = 0;
++	kern_return_t kr;
++	ppnum_t pn0;
++	uint64_t pa0;
++	uint32_t pg;
++
++	kr = kmem_alloc_contig(kernel_map, &va, SHM_TOTAL_SZ, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++	if (kr != KERN_SUCCESS) {
++		printf("veux_spk: kmem_alloc_contig failed (%d)\n", kr);
++		return ENOMEM;
++	}
++
++	pn0 = pmap_find_phys(kernel_pmap, (addr64_t)va);
++	if (pn0 == 0) {
++		printf("veux_spk: pmap_find_phys returned 0\n");
++		return EIO;
++	}
++	pa0 = ptoa_64(pn0);
++	for (pg = 1; pg < (SHM_TOTAL_SZ / PAGE_SIZE); pg++) {
++		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)(va + pg * PAGE_SIZE));
++		if (ptoa_64(pn) != pa0 + pg * PAGE_SIZE) {
++			printf("veux_spk: DMA buffer not physically contiguous at page %u\n", pg);
++			return EIO;
++		}
++	}
++
++	shm_cpu_pa = pa0;
++	veux_audio_shm_va = (uint8_t *)va;
++	veux_audio_shm_pa = cfg_shift ? (pa0 | (((uint64_t)AUDIO_SMMU_SID & 0xful) << 32)) : pa0;
++	veux_audio_shm_size = SHM_TOTAL_SZ;
++	printf("veux_spk: DMA shm va=%p cpu_pa=0x%llx adsp_pa=0x%llx size=0x%x\n",
++	    veux_audio_shm_va, (unsigned long long)shm_cpu_pa,
++	    (unsigned long long)veux_audio_shm_pa, veux_audio_shm_size);
++	return 0;
++}
++
++static int
++submit_pcm_chunk(const void *pcm, uint32_t nbytes)
++{
++	uint32_t idx = 0;
++	uint32_t off;
++	int err;
++
++	err = wait_region_slot(&idx, MAX_IN_FLIGHT, 500u);
++	if (err != 0) {
++		return err;
++	}
++	off = idx * SHM_REGION_SZ;
++	memcpy(veux_audio_shm_va + off, pcm, nbytes);
++	flush_dcache64((addr64_t)(shm_cpu_pa + off), nbytes, TRUE);
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	err = veux_audio_apr_write(off, nbytes);
++	if (err != 0) {
++		__atomic_fetch_and(&region_busy_mask, ~(1u << idx), __ATOMIC_RELEASE);
++		printf("veux_spk: apr_write failed (%d)\n", err);
++	}
++	return err;
++}
++
++static int
++common_hw_bringup(void)
++{
++	uint32_t waited = 0;
++	uint32_t i, found = 0;
++	int err;
++
++	while (!veux_apr_up() && waited < 45000u) {
++		IOSleep(250);
++		waited += 250u;
++	}
++	if (!veux_apr_up()) {
++		printf("veux_spk: APR not up after %u ms\n", waited);
++		return ETIMEDOUT;
++	}
++	printf("veux_spk: APR up after %u ms\n", waited);
++
++	err = veux_audio_apr_core_ready(15000u);
++	if (err != 0) {
++		printf("veux_spk: APR core not ready (%d)\n", err);
++		if (!cfg_force) {
++			return err;
++		}
++	}
++
++	err = veux_audio_apr_vote_lpass(VEUX_LPASS_CORE_HW_DCODEC_BLOCK, &dcodec_client_handle);
++	if (err != 0) {
++		printf("veux_spk: DCODEC LPASS vote failed (%d)\n", err);
++		if (!cfg_force) {
++			return err;
++		}
++	} else {
++		dcodec_voted = true;
++	}
++
++	if (cfg_macro) {
++		err = veux_audio_apr_vote_lpass(VEUX_LPASS_CORE_HW_MACRO_BLOCK, &macro_client_handle);
++		if (err != 0) {
++			printf("veux_spk: MACRO LPASS vote failed (%d)\n", err);
++		} else {
++			macro_voted = true;
++		}
++	}
++
++	lpass_tlmm_va = ml_io_map(LPASS_TLMM_PA, LPASS_TLMM_SZ);
++	if (lpass_tlmm_va == 0) {
++		printf("veux_spk: ml_io_map LPASS TLMM failed\n");
++		return ENOMEM;
++	}
++	lpass_tlmm_mux_i2s();
++
++	if (!veux_smmu_identity(AUDIO_SMMU_SID, 0u, "audio")) {
++		printf("veux_spk: veux_smmu_identity(0x%x) failed\n", AUDIO_SMMU_SID);
++		if (!cfg_force) {
++			return EIO;
++		}
++	}
++
++	err = init_shm_dma();
++	if (err != 0) {
++		return err;
++	}
++
++	veux_audio_apr_set_write_done(write_done_cb);
++
++	for (i = 0; i < AW_NUM_SPK; i++) {
++		uint16_t id = 0;
++		if (aw_read(i, AW_REG_ID, &id) == 0 && id == AW_CHIP_ID) {
++			aw_present[i] = true;
++			found++;
++			printf("veux_spk: detected AW88261 at 0x%02x (ID=0x%04x)\n", aw_addrs[i], id);
++		} else {
++			aw_present[i] = false;
++			printf("veux_spk: no AW88261 at 0x%02x (id=0x%04x)\n", aw_addrs[i], id);
++		}
++	}
++	if (found == 0u) {
++		printf("veux_spk: no AW88261 amplifiers found\n");
++		return ENODEV;
++	}
++	return 0;
++}
++
++static void
++devote_lpass(void)
++{
++	if (macro_voted) {
++		(void)veux_audio_apr_devote_lpass(VEUX_LPASS_CORE_HW_MACRO_BLOCK, macro_client_handle);
++		macro_voted = false;
++	}
++	if (dcodec_voted) {
++		(void)veux_audio_apr_devote_lpass(VEUX_LPASS_CORE_HW_DCODEC_BLOCK, dcodec_client_handle);
++		dcodec_voted = false;
++	}
++}
++
++static int
++start_playback_pipeline(void)
++{
++	uint32_t below;
++	int err;
++	uint32_t i, up = 0;
++
++	lck_mtx_lock(&spk_lock);
++	below = cur_below;
++	below_dirty = false;
++	lck_mtx_unlock(&spk_lock);
++
++	err = veux_audio_apr_port_start(cfg_bclk_hz, cfg_bit_width);
++	if (err != 0) {
++		printf("veux_spk: port_start failed (%d)\n", err);
++		return err;
++	}
++	port_active = true;
++
++	for (i = 0; i < AW_NUM_SPK; i++) {
++		if (aw_present[i]) {
++			if (aw_power_up_one(i, cfg_bclk_hz, cfg_bit_width, below) == 0) {
++				up++;
++			}
++		}
++	}
++	if (up == 0u) {
++		(void)veux_audio_apr_port_stop();
++		port_active = false;
++		return EIO;
++	}
++
++	err = veux_audio_apr_stream_open(cfg_bit_width);
++	if (err != 0) {
++		printf("veux_spk: stream_open failed (%d)\n", err);
++		aw_power_down_all();
++		(void)veux_audio_apr_port_stop();
++		port_active = false;
++		return err;
++	}
++	stream_active = true;
++	return 0;
++}
++
++static void
++stop_playback_pipeline(void)
++{
++	wait_all_writes_done(500u);
++	aw_power_down_all();
++	if (stream_active) {
++		(void)veux_audio_apr_stream_close();
++		stream_active = false;
++	}
++	if (port_active) {
++		(void)veux_audio_apr_port_stop();
++		port_active = false;
++	}
++}
++
++static void
++run_mode2_tone_test(void)
++{
++	static int16_t chunk[CHUNK_FRAMES * 2u];
++	uint32_t c, f, total_frames = TONE_CHUNKS * CHUNK_FRAMES;
++	uint32_t fade_frames = 48u; /* 1 ms */
++	int err;
++
++	err = start_playback_pipeline();
++	if (err != 0) {
++		return;
++	}
++
++	printf("veux_spk: mode 2 playing 2 s 1 kHz stereo sine (bclk=%u bits=%u below=%u)\n",
++	    cfg_bclk_hz, cfg_bit_width, cur_below);
++
++	__atomic_store_n(&wr_done_cnt, 0u, __ATOMIC_RELAXED);
++	__atomic_store_n(&wr_err_cnt, 0u, __ATOMIC_RELAXED);
++	__atomic_store_n(&last_wr_status, 0u, __ATOMIC_RELAXED);
++
++	for (c = 0; c < TONE_CHUNKS; c++) {
++		for (f = 0; f < CHUNK_FRAMES; f++) {
++			uint32_t g = c * CHUNK_FRAMES + f;
++			int32_t s = sine48[g % 48u];
++			if (g < fade_frames) {
++				s = (s * (int32_t)g) / (int32_t)fade_frames;
++			} else if (g >= total_frames - fade_frames) {
++				s = (s * (int32_t)(total_frames - 1u - g)) / (int32_t)fade_frames;
++			}
++			chunk[f * 2u] = (int16_t)s;
++			chunk[f * 2u + 1u] = (int16_t)s;
++		}
++		if (submit_pcm_chunk(chunk, CHUNK_BYTES) != 0) {
++			break;
++		}
++	}
++
++	wait_all_writes_done(1000u);
++	printf("veux_spk: tone done (done=%u err=%u last_status=0x%x)\n",
++	    __atomic_load_n(&wr_done_cnt, __ATOMIC_RELAXED),
++	    __atomic_load_n(&wr_err_cnt, __ATOMIC_RELAXED),
++	    __atomic_load_n(&last_wr_status, __ATOMIC_RELAXED));
++
++	if (aw_present[0]) {
++		aw_log_status(0u, "post_tone");
++	}
++	if (aw_present[1]) {
++		aw_log_status(1u, "post_tone");
++	}
++	stop_playback_pipeline();
++}
++
++static int
++spk_open(dev_t dev, int flags, int devtype, struct proc *p)
++{
++	(void)dev;
++	(void)flags;
++	(void)devtype;
++	(void)p;
++
++	return 0;
++}
++
++static int
++spk_close(dev_t dev, int flags, int devtype, struct proc *p)
++{
++	(void)dev;
++	(void)flags;
++	(void)devtype;
++	(void)p;
++
++	return 0;
++}
++
++static int
++spk_write(dev_t dev, struct uio *uio, int ioflag)
++{
++	uint8_t tmp[1024];
++	int err = 0;
++
++	(void)dev;
++	(void)ioflag;
++
++	while (uio_resid(uio) > 0) {
++		size_t want = (size_t)uio_resid(uio);
++		uint32_t space, take, first, second;
++
++		if (want > sizeof(tmp)) {
++			want = sizeof(tmp);
++		}
++		want &= ~(size_t)(FRAME_BYTES - 1u);
++		if (want == 0) {
++			break;
++		}
++		err = uiomove((caddr_t)tmp, (int)want, uio);
++		if (err != 0) {
++			return err;
++		}
++
++		lck_mtx_lock(&spk_lock);
++		space = RING_BYTES - ring_used;
++		space &= ~(FRAME_BYTES - 1u);
++		if (space == 0u) {
++			lck_mtx_unlock(&spk_lock);
++			break;
++		}
++		take = ((uint32_t)want < space) ? (uint32_t)want : space;
++		first = RING_BYTES - ring_wr;
++		if (first > take) {
++			first = take;
++		}
++		memcpy(ring_buf + ring_wr, tmp, first);
++		second = take - first;
++		if (second > 0u) {
++			memcpy(ring_buf, tmp + first, second);
++		}
++		ring_wr = (ring_wr + take) % RING_BYTES;
++		ring_used += take;
++		lck_mtx_unlock(&spk_lock);
++
++		thread_wakeup((event_t)&ring_wait_chan);
++		if (take < (uint32_t)want) {
++			break;
++		}
++	}
++	return 0;
++}
++
++static int
++spk_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag, struct proc *p)
++{
++	(void)dev;
++	(void)fflag;
++	(void)p;
++
++	switch (cmd) {
++	case VEUX_AUDIO_IOC_SET_ACF: {
++		const struct veux_audio_acf *req = (const struct veux_audio_acf *)data;
++		int err;
++
++		if (req->len == 0u || req->len > ACF_MAX_SIZE || req->ptr == 0u) {
++			return EINVAL;
++		}
++		lck_mtx_lock(&spk_lock);
++		err = copyin((user_addr_t)req->ptr, acf_buf, req->len);
++		if (err == 0) {
++			err = parse_acf_locked(acf_buf, req->len);
++		}
++		lck_mtx_unlock(&spk_lock);
++		return err;
++	}
++	case VEUX_AUDIO_IOC_SET_BELOW: {
++		uint32_t below = *(const uint32_t *)data;
++		bool active;
++
++		if (below > AW_MUTE_VOL_BELOW) {
++			below = AW_MUTE_VOL_BELOW;
++		}
++		lck_mtx_lock(&spk_lock);
++		cur_below = below;
++		below_dirty = true;
++		active = stream_active;
++		lck_mtx_unlock(&spk_lock);
++		if (active) {
++			thread_wakeup((event_t)&ring_wait_chan);
++		}
++		return 0;
++	}
++	default:
++		return ENOTTY;
++	}
++}
++
++static struct cdevsw spk_cdevsw = {
++	.d_open       = spk_open,
++	.d_close      = spk_close,
++	.d_read       = eno_rdwrt,
++	.d_write      = spk_write,
++	.d_ioctl      = spk_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = 0
++};
++
++static uint32_t
++ring_pop(uint8_t *dst, uint32_t max_bytes)
++{
++	uint32_t take, first, second;
++
++	lck_mtx_lock(&spk_lock);
++	take = (ring_used < max_bytes) ? ring_used : max_bytes;
++	take &= ~(FRAME_BYTES - 1u);
++	if (take > 0u) {
++		first = RING_BYTES - ring_rd;
++		if (first > take) {
++			first = take;
++		}
++		memcpy(dst, ring_buf + ring_rd, first);
++		second = take - first;
++		if (second > 0u) {
++			memcpy(dst + first, ring_buf, second);
++		}
++		ring_rd = (ring_rd + take) % RING_BYTES;
++		ring_used -= take;
+ 	}
+-	(void)thread_terminate(current_thread());
+-	thread_block(THREAD_CONTINUE_NULL);
++	lck_mtx_unlock(&spk_lock);
++	return take;
++}
++
++static void
++run_mode3_feeder(void)
++{
++	static uint8_t chunk[CHUNK_BYTES];
++	int major;
++	uint64_t idle_since = 0;
++
++	major = cdevsw_add(-1, &spk_cdevsw);
++	if (major < 0) {
++		printf("veux_spk: cdevsw_add failed\n");
++		return;
++	}
++	if (devfs_make_node(makedev(major, 0), DEVFS_CHAR,
++	    UID_ROOT, GID_WHEEL, 0666, "veux-audio") == NULL) {
++		printf("veux_spk: devfs_make_node failed\n");
++		return;
++	}
++	printf("veux_spk: /dev/veux-audio ready (major=%d bclk=%u bits=%u below=%u)\n",
++	    major, cfg_bclk_hz, cfg_bit_width, cur_below);
++
++	for (;;) {
++		uint32_t got;
++		uint64_t now_ns = 0;
++
++		if (!stream_active) {
++			lck_mtx_lock(&spk_lock);
++			if (ring_used < CHUNK_BYTES) {
++				lck_mtx_unlock(&spk_lock);
++				assert_wait_timeout((event_t)&ring_wait_chan,
++				    THREAD_UNINT, 200, 1000 * NSEC_PER_USEC);
++				thread_block(THREAD_CONTINUE_NULL);
++				continue;
++			}
++			lck_mtx_unlock(&spk_lock);
++
++			if (start_playback_pipeline() != 0) {
++				IOSleep(200);
++				continue;
++			}
++			idle_since = 0;
++		}
++
++		lck_mtx_lock(&spk_lock);
++		if (below_dirty) {
++			uint32_t below = cur_below;
++			below_dirty = false;
++			lck_mtx_unlock(&spk_lock);
++			aw_set_vol_hw(0u, below);
++			aw_set_vol_hw(1u, below);
++		} else {
++			lck_mtx_unlock(&spk_lock);
++		}
++
++		got = ring_pop(chunk, CHUNK_BYTES);
++		if (got > 0u) {
++			if (got < CHUNK_BYTES) {
++				memset(chunk + got, 0, CHUNK_BYTES - got);
++			}
++			idle_since = 0;
++			(void)submit_pcm_chunk(chunk, CHUNK_BYTES);
++		} else {
++			absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
++			if (idle_since == 0) {
++				idle_since = now_ns;
++			} else if ((now_ns - idle_since) >= (uint64_t)SILENCE_STOP_MS * 1000000ull) {
++				printf("veux_spk: idle timeout, stopping pipeline\n");
++				stop_playback_pipeline();
++				idle_since = 0;
++				continue;
++			}
++			assert_wait_timeout((event_t)&ring_wait_chan,
++			    THREAD_UNINT, 20, 1000 * NSEC_PER_USEC);
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++	}
++}
++
++static void
++speaker_thread(void *param, wait_result_t wr)
++{
++	uint32_t mode = (uint32_t)(uintptr_t)param;
++
++	(void)wr;
++	if (mode == 1u) {
++		uint8_t found[16];
++		int n, i;
++
++		IOSleep(15000);
++		printf("veux_spk: mode 1 I2C scan on GPIO %u/%u\n", SDA, SCL);
++		n = veux_i2c_scan(SDA, SCL, found, (unsigned)sizeof(found));
++		printf("veux_spk: mode 1 found %d device(s)\n", n);
++		for (i = 0; i < n && i < (int)sizeof(found); i++) {
++			uint16_t id0 = 0, id3 = 0;
++			int r0 = veux_i2c_read16(SDA, SCL, found[i], 0x00u, &id0);
++			int r3 = veux_i2c_read16(SDA, SCL, found[i], 0x03u, &id3);
++			printf("veux_spk: addr=0x%02x r00=%d(0x%04x) r03=%d(0x%04x)\n",
++			    found[i], r0, id0, r3, id3);
++		}
++		thread_terminate(current_thread());
++		return;
++	}
++
++	if (common_hw_bringup() != 0) {
++		devote_lpass();
++		thread_terminate(current_thread());
++		return;
++	}
++
++	if (mode == 2u) {
++		run_mode2_tone_test();
++		devote_lpass();
++		thread_terminate(current_thread());
++		return;
++	}
++
++	run_mode3_feeder();
++	devote_lpass();
++	thread_terminate(current_thread());
+ }
+ 
+ void
+ veux_speaker_start(void)
+ {
+-	int on = 0;
+-	thread_t t;
+-	(void)PE_parse_boot_argn("veuxspk", &on, sizeof(on));
+-	if (!on) {
++	uint32_t mode = 0;
++	uint32_t bits = 16;
++	thread_t th = THREAD_NULL;
++
++	if (!PE_parse_boot_argn("veuxspk", &mode, sizeof(mode)) || mode == 0u) {
+ 		return;
+ 	}
+-	if (kernel_thread_start(spk_thread, NULL, &t) == KERN_SUCCESS) {
+-		thread_deallocate(t);
++	(void)PE_parse_boot_argn("veuxspkbclk", &cfg_bclk_hz, sizeof(cfg_bclk_hz));
++	if (PE_parse_boot_argn("veuxspkbits", &bits, sizeof(bits)) &&
++	    (bits == 16u || bits == 20u || bits == 24u || bits == 32u)) {
++		cfg_bit_width = (uint16_t)bits;
++	}
++	(void)PE_parse_boot_argn("veuxspkshift", &cfg_shift, sizeof(cfg_shift));
++	(void)PE_parse_boot_argn("veuxspkforce", &cfg_force, sizeof(cfg_force));
++	(void)PE_parse_boot_argn("veuxspkmacro", &cfg_macro, sizeof(cfg_macro));
++	if (PE_parse_boot_argn("veuxspkvol", &cur_below, sizeof(cur_below)) &&
++	    cur_below > AW_MUTE_VOL_BELOW) {
++		cur_below = AW_MUTE_VOL_BELOW;
++	}
++
++	printf("veux_spk: starting mode=%u bclk=%u bits=%u shift=%u force=%u macro=%u below=%u\n",
++	    mode, cfg_bclk_hz, cfg_bit_width, cfg_shift, cfg_force, cfg_macro, cur_below);
++
++	if (kernel_thread_start(speaker_thread, (void *)(uintptr_t)mode, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	} else {
++		printf("veux_spk: kernel_thread_start failed\n");
+ 	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/bsd/dev/veux_audio_apr.h b/bsd/dev/veux_audio_apr.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_audio_apr.h
+@@ -0,0 +1,34 @@
++/*
++ * veux speaker audio APR client (Q6CORE, Q6AFE, Q6ADM, Q6ASM) for SM6375 (veux).
++ * Adapted from andyleenz/pixel3-ios 0187-blueline-audio-tone.patch (MIT) for
++ * SECONDARY_MI2S_RX (0x1002) and LPASS HW core voting (q6afe.c).
++ */
++#ifndef VEUX_AUDIO_APR_H
++#define VEUX_AUDIO_APR_H
++
++#include <sys/types.h>
++#include <stdint.h>
++#include <stdbool.h>
++
++typedef void (*veux_audio_write_done_fn)(uint32_t off, uint32_t len, uint32_t status);
++
++extern uint8_t *veux_audio_shm_va;
++extern uint64_t veux_audio_shm_pa;
++extern uint32_t veux_audio_shm_size;
++
++int veux_audio_apr_core_ready(unsigned timeout_ms);
++int veux_audio_apr_vote_lpass(uint32_t hw_block_id, uint32_t *client_handle);
++int veux_audio_apr_devote_lpass(uint32_t hw_block_id, uint32_t client_handle);
++int veux_audio_apr_port_start(uint32_t bclk_hz, uint16_t bit_width);
++int veux_audio_apr_port_stop(void);
++int veux_audio_apr_stream_open(uint16_t dev_bit_width);
++int veux_audio_apr_stream_close(void);
++void veux_audio_apr_set_write_done(veux_audio_write_done_fn fn);
++uint32_t veux_audio_apr_writes_in_flight(void);
++int veux_audio_apr_write(uint32_t off, uint32_t len);
++void veux_audio_apr_rx(const void *pkt, uint32_t len);
++
++#define VEUX_LPASS_CORE_HW_MACRO_BLOCK		0x3u
++#define VEUX_LPASS_CORE_HW_DCODEC_BLOCK		0x4u
++
++#endif /* VEUX_AUDIO_APR_H */
+diff --git a/bsd/dev/veux_audio_apr.c b/bsd/dev/veux_audio_apr.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_audio_apr.c
+@@ -0,0 +1,821 @@
++/*
++ * veux speaker audio APR client (Q6CORE, Q6AFE, Q6ADM, Q6ASM) for SM6375 (veux).
++ * Adapted from andyleenz/pixel3-ios 0187-blueline-audio-tone.patch (MIT).
++ * Switched from QUAT_TDM_RX_0 to SECONDARY_MI2S_RX (0x1002), matching mainline
++ * Linux sm6375-xiaomi-veux.dts + sm8250.c + q6afe.c.
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <mach/mach_time.h>
++#include "veux_audio_apr.h"
++
++extern void IOSleep(unsigned int milliseconds);
++extern int veux_apr_tx(const void *data, uint32_t len);
++
++uint8_t *veux_audio_shm_va;
++uint64_t veux_audio_shm_pa;
++uint32_t veux_audio_shm_size;
++
++#define APR_HDR_SIZE				20u
++#define APR_HDR_FIELD_SEQ_CMD			0x0250u
++#define APR_DOMAIN_ADSP				4u
++#define APR_DOMAIN_APPS				5u
++#define APR_SVC_ADSP_CORE			3u
++#define APR_SVC_AFE				4u
++#define APR_SVC_ASM				7u
++#define APR_SVC_ADM				8u
++#define APR_BASIC_RSP_RESULT			0x000110E8u
++#define APR_RSP_ACCEPTED			0x000100BEu
++
++#define ADSP_EOK				0x0u
++#define ADSP_EFAILED				0x1u
++#define ADSP_EUNSUPPORTED			0x3u
++#define ADSP_EABORTED				0xDu
++
++/* AVCS (Q6CORE) */
++#define AVCS_CMD_ADSP_EVENT_GET_STATE		0x0001290Cu
++#define AVCS_CMDRSP_ADSP_EVENT_GET_STATE	0x0001290Du
++#define AVCS_CMD_GET_FWK_VERSION		0x0001292Cu
++#define AVCS_CMDRSP_GET_FWK_VERSION		0x0001292Du
++
++/* AFE */
++#define AFE_SVC_CMD_SET_PARAM			0x000100F3u
++#define AFE_PORT_CMD_SET_PARAM_V2		0x000100EFu
++#define AFE_PORT_CMD_DEVICE_START		0x000100E5u
++#define AFE_PORT_CMD_DEVICE_STOP		0x000100E6u
++#define AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE	0x000100F4u
++#define AFE_CMDRSP_REMOTE_LPASS_CORE_HW_VOTE	0x000100F5u
++#define AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE	0x000100F6u
++
++#define AFE_MODULE_CLOCK_SET			0x0001028Fu
++#define AFE_PARAM_ID_CLOCK_SET			0x00010290u
++#define Q6AFE_LPASS_CLK_ID_SEC_MI2S_IBIT	0x102u
++#define Q6AFE_LPASS_CLK_ATTRIBUTE_COUPLE_NO	0x1u
++#define Q6AFE_LPASS_CLK_ROOT_DEFAULT		0x0u
++
++#define AFE_MODULE_AUDIO_DEV_INTERFACE		0x0001020Cu
++#define AFE_PARAM_ID_I2S_CONFIG			0x0001020Du
++#define AFE_API_VERSION_I2S_CONFIG		0x1u
++#define AFE_PORT_I2S_SD0			0x1u
++#define AFE_PORT_I2S_STEREO			0x1u
++#define AFE_PORT_CONFIG_I2S_WS_SRC_INTERNAL	0x1u
++#define AFE_LINEAR_PCM_DATA			0x0u
++
++#define AFE_PORT_ID_SECONDARY_MI2S_RX		0x1002u
++#define SND_RATE				48000u
++#define SND_CHANNELS				2u
++
++/* ADM */
++#define ADM_CMD_DEVICE_OPEN_V5			0x00010326u
++#define ADM_CMDRSP_DEVICE_OPEN_V5		0x00010329u
++#define ADM_CMD_DEVICE_CLOSE_V5			0x00010327u
++#define ADM_CMD_MATRIX_MAP_ROUTINGS_V5		0x00010325u
++#define ADM_MATRIX_ID_AUDIO_RX			0u
++#define ADM_COPP_MODE_RX_PATH			1u
++#define ADM_ENDPOINT_IGNORE			0xFFFFu
++#define NULL_COPP_TOPOLOGY			0x00010312u
++#define INVALID_COPP_ID				0xFFu
++#define PCM_CHANNEL_FL				1u
++#define PCM_CHANNEL_FR				2u
++
++/* ASM */
++#define ASM_CMD_SHARED_MEM_MAP_REGIONS		0x00010D92u
++#define ASM_CMDRSP_SHARED_MEM_MAP_REGIONS	0x00010D93u
++#define ASM_CMD_SHARED_MEM_UNMAP_REGIONS	0x00010D94u
++#define ADSP_MEMORY_MAP_SHMEM8_4K_POOL		3u
++#define ASM_STREAM_CMD_OPEN_WRITE_V3		0x00010DB3u
++#define ASM_STREAM_POSTPROCOPO_ID_NONE		0x00010C68u
++#define ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2	0x00010DA5u
++#define ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2	0x00010D98u
++#define ASM_SESSION_CMD_RUN_V2			0x00010DAAu
++#define ASM_DATA_CMD_WRITE_V2			0x00010DABu
++#define ASM_DATA_EVENT_WRITE_DONE_V2		0x00010D99u
++#define ASM_SESSION_EVENT_RX_UNDERFLOW		0x00010C17u
++#define ASM_STREAM_CMD_CLOSE			0x00010BCDu
++
++#define ASM_SESSION				1u
++#define ASM_PORT				((ASM_SESSION << 8) | 1u)
++#define SND_FRAME_BYTES				4u
++#define SND_TIMEOUT_MS				1000u
++#define SND_MAX_PAYLOAD				96u
++#define SND_TOK_WRITE				0x80000000u
++#define SND_WR_SLOTS				16u
++#define SND_NO_COPP				0xFFFFu
++
++struct veux_apr_hdr {
++	uint16_t hdr_field, pkt_size;
++	uint8_t src_svc, src_domain;
++	uint16_t src_port;
++	uint8_t dest_svc, dest_domain;
++	uint16_t dest_port;
++	uint32_t token, opcode;
++} __attribute__((packed));
++
++struct veux_afe_svc_cmd {
++	uint32_t payload_size, addr_lsw, addr_msw, mem_map_handle;
++} __attribute__((packed));
++
++struct veux_afe_port_cmd {
++	uint16_t port_id, payload_size;
++	uint32_t addr_lsw, addr_msw, mem_map_handle;
++} __attribute__((packed));
++
++struct veux_param_hdr {
++	uint32_t module_id, param_id;
++	uint16_t param_size, reserved;
++} __attribute__((packed));
++
++struct veux_pair16 {
++	uint16_t id, value;
++} __attribute__((packed));
++
++struct veux_lpass_vote {
++	uint32_t hw_block_id;
++	char client_name[8];
++} __attribute__((packed));
++
++struct veux_lpass_devote {
++	uint32_t hw_block_id;
++	uint32_t client_handle;
++} __attribute__((packed));
++
++struct veux_clk_set {
++	uint32_t minor_version, clk_id, clk_freq_in_hz;
++	uint16_t clk_attri, clk_root;
++	uint32_t enable;
++} __attribute__((packed));
++
++struct veux_i2s_cfg {
++	uint32_t i2s_cfg_minor_version;
++	uint16_t bit_width;
++	uint16_t channel_mode;
++	uint16_t mono_stereo;
++	uint16_t ws_src;
++	uint32_t sample_rate;
++	uint16_t data_format;
++	uint16_t reserved;
++} __attribute__((packed));
++
++struct veux_adm_open {
++	uint16_t flags, mode_of_operation, endpoint_id_1, endpoint_id_2;
++	uint32_t topology_id;
++	uint16_t dev_num_channel, bit_width;
++	uint32_t sample_rate;
++	uint8_t dev_channel_mapping[8];
++} __attribute__((packed));
++
++struct veux_adm_map {
++	uint32_t matrix_id, num_sessions;
++	uint16_t session_id, num_copps, copp_id, pad;
++} __attribute__((packed));
++
++struct veux_mem_map {
++	uint16_t mem_pool_id, num_regions;
++	uint32_t property_flag;
++	uint32_t shm_addr_lsw, shm_addr_msw, mem_size_bytes;
++} __attribute__((packed));
++
++struct veux_open_write {
++	uint32_t mode_flags;
++	uint16_t sink_endpointype, bits_per_sample;
++	uint32_t postprocopo_id, dec_fmt_id;
++} __attribute__((packed));
++
++struct veux_media_fmt {
++	uint32_t fmt_blk_size;
++	uint16_t num_channels, bits_per_sample;
++	uint32_t sample_rate;
++	uint16_t is_signed, reserved;
++	uint8_t channel_mapping[8];
++} __attribute__((packed));
++
++struct veux_write {
++	uint32_t buf_addr_lsw, buf_addr_msw, mem_map_handle, buf_size;
++	uint32_t seq_id, timestamp_lsw, timestamp_msw, flags;
++} __attribute__((packed));
++
++_Static_assert(sizeof(struct veux_apr_hdr) == APR_HDR_SIZE &&
++    sizeof(struct veux_afe_svc_cmd) == 16 &&
++    sizeof(struct veux_afe_port_cmd) == 16 &&
++    sizeof(struct veux_param_hdr) == 12 &&
++    sizeof(struct veux_lpass_vote) == 12 &&
++    sizeof(struct veux_lpass_devote) == 8 &&
++    sizeof(struct veux_clk_set) == 20 &&
++    sizeof(struct veux_i2s_cfg) == 20 &&
++    sizeof(struct veux_adm_open) == 28 &&
++    sizeof(struct veux_adm_map) == 16 &&
++    sizeof(struct veux_mem_map) == 20 &&
++    sizeof(struct veux_open_write) == 16 &&
++    sizeof(struct veux_media_fmt) == 24 &&
++    sizeof(struct veux_write) == 32, "veux apr payload sizes");
++
++static struct {
++	uint32_t token, done;
++	uint32_t opcode, status, len;
++	uint32_t pl[32];
++} v_rsp;
++
++static uint32_t v_seq = 0x100u;
++
++static struct {
++	uint32_t busy, off, len;
++} v_wr[SND_WR_SLOTS];
++static uint32_t v_wr_inflight;
++static veux_audio_write_done_fn v_wr_cb;
++
++static struct {
++	bool port_up;
++	uint32_t bclk_hz;
++	bool stream_open, running;
++	uint16_t copp_id;
++	uint32_t mem_handle;
++	uint32_t underflows;
++} v_st = { .copp_id = SND_NO_COPP };
++
++static uint64_t
++ms_abs(uint32_t ms)
++{
++	uint64_t t;
++	nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &t);
++	return t;
++}
++
++static const char *
++adsp_err(uint32_t s)
++{
++	static const char *const names[] = {
++		"EOK", "EFAILED", "EBADPARAM", "EUNSUPPORTED", "EVERSION", "EUNEXPECTED",
++		"EPANIC", "ENORESOURCE", "EHANDLE", "EALREADY", "ENOTREADY", "EPENDING",
++		"EBUSY", "EABORTED", "EPREEMPTED", "ECONTINUE", "EIMMEDIATE", "ENOTIMPL",
++		"ENEEDMORE", "?", "ENOMEMORY", "ENOTEXIST",
++	};
++	if (s < sizeof(names) / sizeof(names[0])) {
++		return names[s];
++	}
++	return s == 0x11174u ? "ETERMINATED" : "?";
++}
++
++static void
++apr_hdr(struct veux_apr_hdr *h, uint8_t svc, uint16_t src_port, uint16_t dest_port,
++    uint32_t token, uint32_t opcode, uint32_t payload_len)
++{
++	h->hdr_field = APR_HDR_FIELD_SEQ_CMD;
++	h->pkt_size = (uint16_t)(APR_HDR_SIZE + payload_len);
++	h->src_svc = h->dest_svc = svc;
++	h->src_domain = APR_DOMAIN_APPS;
++	h->dest_domain = APR_DOMAIN_ADSP;
++	h->src_port = src_port;
++	h->dest_port = dest_port;
++	h->token = token;
++	h->opcode = opcode;
++}
++
++static int
++apr_send_wait(const char *what, uint8_t svc, uint16_t src_port, uint16_t dest_port,
++    uint32_t opcode, const void *payload, uint32_t len, uint32_t timeout_ms, bool quiet)
++{
++	uint8_t pkt[APR_HDR_SIZE + SND_MAX_PAYLOAD] __attribute__((aligned(8)));
++	uint32_t tok, t;
++	uint64_t deadline;
++	int txrc = 0;
++
++	if (len > SND_MAX_PAYLOAD) {
++		return -EINVAL;
++	}
++	do {
++		tok = ++v_seq & ~SND_TOK_WRITE;
++	} while (tok == 0);
++	apr_hdr((struct veux_apr_hdr *)pkt, svc, src_port, dest_port, tok, opcode, len);
++	if (len != 0) {
++		memcpy(pkt + APR_HDR_SIZE, payload, len);
++	}
++
++	__atomic_store_n(&v_rsp.done, 0, __ATOMIC_RELAXED);
++	__atomic_store_n(&v_rsp.token, tok, __ATOMIC_RELEASE);
++	for (int retry = 0; retry < 50; retry++) {
++		txrc = veux_apr_tx(pkt, APR_HDR_SIZE + len);
++		if (txrc != EAGAIN) {
++			break;
++		}
++		IOSleep(2);
++	}
++	if (txrc != 0) {
++		__atomic_store_n(&v_rsp.token, 0, __ATOMIC_RELEASE);
++		printf("VEUX SPK: %s (op %#x): veux_apr_tx err %d\n", what, opcode, txrc);
++		return -txrc;
++	}
++
++	deadline = mach_absolute_time() + ms_abs(timeout_ms);
++	while (!__atomic_load_n(&v_rsp.done, __ATOMIC_ACQUIRE)) {
++		if (mach_absolute_time() > deadline) {
++			t = tok;
++			if (__atomic_compare_exchange_n(&v_rsp.token, &t, 0, false,
++			    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++				if (!quiet) {
++					printf("VEUX SPK: %s (op %#x): timeout %u ms\n", what, opcode, timeout_ms);
++				}
++				return -ETIMEDOUT;
++			}
++		}
++		IOSleep(1);
++	}
++
++	if (v_rsp.opcode == APR_BASIC_RSP_RESULT && v_rsp.pl[0] != opcode) {
++		printf("VEUX SPK: %s: reply op %#x != sent %#x\n", what, v_rsp.pl[0], opcode);
++	}
++	if (v_rsp.status != ADSP_EOK) {
++		if (!quiet) {
++			printf("VEUX SPK: %s (op %#x): ADSP %s (%#x)\n", what, opcode,
++			    adsp_err(v_rsp.status), v_rsp.status);
++		}
++		return (int)v_rsp.status;
++	}
++	return 0;
++}
++
++static int
++apr_cmd(const char *what, uint8_t svc, uint16_t src_port, uint16_t dest_port,
++    uint32_t opcode, const void *payload, uint32_t len)
++{
++	return apr_send_wait(what, svc, src_port, dest_port, opcode, payload, len, SND_TIMEOUT_MS, false);
++}
++
++static int
++afe_set(const char *what, uint16_t port, uint32_t module_id, uint32_t param_id,
++    const void *data, uint16_t size)
++{
++	uint8_t pl[16 + sizeof(struct veux_param_hdr) + sizeof(struct veux_i2s_cfg)];
++	struct veux_param_hdr ph = { .module_id = module_id, .param_id = param_id, .param_size = size };
++	struct veux_afe_svc_cmd sc = { .payload_size = (uint32_t)(sizeof(ph) + size) };
++	struct veux_afe_port_cmd pc = { .port_id = port, .payload_size = (uint16_t)(sizeof(ph) + size) };
++
++	if (size > sizeof(struct veux_i2s_cfg)) {
++		return -EINVAL;
++	}
++	if (port != 0) {
++		memcpy(pl, &pc, sizeof(pc));
++	} else {
++		memcpy(pl, &sc, sizeof(sc));
++	}
++	memcpy(pl + 16, &ph, sizeof(ph));
++	memcpy(pl + 16 + sizeof(ph), data, size);
++	return apr_cmd(what, APR_SVC_AFE, 0, 0,
++	    port != 0 ? AFE_PORT_CMD_SET_PARAM_V2 : AFE_SVC_CMD_SET_PARAM,
++	    pl, 16u + (uint32_t)sizeof(ph) + size);
++}
++
++static int
++avcs_version(bool quiet)
++{
++	int rc = apr_send_wait("AVCS version", APR_SVC_ADSP_CORE, 0, 0,
++	    AVCS_CMD_GET_FWK_VERSION, NULL, 0, 200, quiet);
++	if (rc != 0) {
++		return rc;
++	}
++	if (v_rsp.opcode != AVCS_CMDRSP_GET_FWK_VERSION || v_rsp.len < 20) {
++		return -EPROTO;
++	}
++	printf("VEUX SPK: AVS %u.%u.%u.%u, %u services\n",
++	    v_rsp.pl[0], v_rsp.pl[1], v_rsp.pl[2], v_rsp.pl[3], v_rsp.pl[4]);
++	return 0;
++}
++
++int
++veux_audio_apr_core_ready(unsigned timeout_ms)
++{
++	uint64_t deadline = mach_absolute_time() + ms_abs(timeout_ms);
++	int rc;
++
++	for (;;) {
++		rc = apr_send_wait("AVCS state", APR_SVC_ADSP_CORE, 0, 0,
++		    AVCS_CMD_ADSP_EVENT_GET_STATE, NULL, 0, 150, true);
++		if (rc == 0 && v_rsp.opcode == AVCS_CMDRSP_ADSP_EVENT_GET_STATE && v_rsp.pl[0] != 0) {
++			printf("VEUX SPK: ADSP audio services ready\n");
++			(void)avcs_version(false);
++			return 0;
++		}
++		if (rc == (int)ADSP_EUNSUPPORTED && avcs_version(true) == 0) {
++			printf("VEUX SPK: ADSP audio services ready (no state query)\n");
++			return 0;
++		}
++		if (mach_absolute_time() > deadline) {
++			printf("VEUX SPK: ADSP audio services not ready after %u ms (last %d)\n", timeout_ms, rc);
++			return -ETIMEDOUT;
++		}
++		IOSleep(50);
++	}
++}
++
++int
++veux_audio_apr_vote_lpass(uint32_t hw_block_id, uint32_t *client_handle)
++{
++	struct veux_lpass_vote v;
++	bzero(&v, sizeof(v));
++	v.hw_block_id = hw_block_id;
++	memcpy(v.client_name, "adsp", 4);
++	int rc = apr_cmd("LPASS HW vote", APR_SVC_AFE, 0, 0,
++	    AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE, &v, sizeof(v));
++	if (rc == 0) {
++		if (client_handle != NULL) {
++			*client_handle = v_rsp.pl[0];
++		}
++		printf("VEUX SPK: LPASS HW block %#x voted (handle %#x)\n", hw_block_id, v_rsp.pl[0]);
++	}
++	return rc;
++}
++
++int
++veux_audio_apr_devote_lpass(uint32_t hw_block_id, uint32_t client_handle)
++{
++	struct veux_lpass_devote d = { .hw_block_id = hw_block_id, .client_handle = client_handle };
++	uint8_t pkt[APR_HDR_SIZE + sizeof(d)];
++	apr_hdr((struct veux_apr_hdr *)pkt, APR_SVC_AFE, 0, 0, ++v_seq & ~SND_TOK_WRITE,
++	    AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE, sizeof(d));
++	memcpy(pkt + APR_HDR_SIZE, &d, sizeof(d));
++	return veux_apr_tx(pkt, sizeof(pkt));
++}
++
++static int
++sec_mi2s_clock(uint32_t hz, bool on)
++{
++	struct veux_clk_set clk = {
++		.minor_version = 1,
++		.clk_id = Q6AFE_LPASS_CLK_ID_SEC_MI2S_IBIT,
++		.clk_freq_in_hz = on ? hz : 0u,
++		.clk_attri = Q6AFE_LPASS_CLK_ATTRIBUTE_COUPLE_NO,
++		.clk_root = Q6AFE_LPASS_CLK_ROOT_DEFAULT,
++		.enable = on ? 1u : 0u,
++	};
++	return afe_set(on ? "SEC_MI2S_IBIT on" : "SEC_MI2S_IBIT off", 0,
++	    AFE_MODULE_CLOCK_SET, AFE_PARAM_ID_CLOCK_SET, &clk, sizeof(clk));
++}
++
++int
++veux_audio_apr_port_start(uint32_t bclk_hz, uint16_t bit_width)
++{
++	struct veux_i2s_cfg cfg = {
++		.i2s_cfg_minor_version = AFE_API_VERSION_I2S_CONFIG,
++		.bit_width = bit_width,
++		.channel_mode = AFE_PORT_I2S_SD0,
++		.mono_stereo = AFE_PORT_I2S_STEREO,
++		.ws_src = AFE_PORT_CONFIG_I2S_WS_SRC_INTERNAL,
++		.sample_rate = SND_RATE,
++		.data_format = AFE_LINEAR_PCM_DATA,
++		.reserved = 0,
++	};
++	struct veux_pair16 start = { .id = AFE_PORT_ID_SECONDARY_MI2S_RX, .value = 0 };
++	int rc;
++
++	if (v_st.port_up) {
++		return 0;
++	}
++	rc = sec_mi2s_clock(bclk_hz, true);
++	if (rc != 0) {
++		return rc;
++	}
++	rc = afe_set("SEC_MI2S I2S cfg", AFE_PORT_ID_SECONDARY_MI2S_RX,
++	    AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_I2S_CONFIG, &cfg, sizeof(cfg));
++	if (rc != 0) {
++		(void)sec_mi2s_clock(bclk_hz, false);
++		return rc;
++	}
++	rc = apr_cmd("AFE start SEC_MI2S_RX", APR_SVC_AFE, 0, 0,
++	    AFE_PORT_CMD_DEVICE_START, &start, sizeof(start));
++	if (rc != 0) {
++		(void)sec_mi2s_clock(bclk_hz, false);
++		return rc;
++	}
++	v_st.port_up = true;
++	v_st.bclk_hz = bclk_hz;
++	printf("VEUX SPK: SECONDARY_MI2S_RX up: %u Hz, %u-bit stereo, bclk %u Hz\n",
++	    SND_RATE, bit_width, bclk_hz);
++	return 0;
++}
++
++int
++veux_audio_apr_port_stop(void)
++{
++	struct veux_pair16 stop = { .id = AFE_PORT_ID_SECONDARY_MI2S_RX, .value = 0 };
++	int rc;
++
++	if (!v_st.port_up) {
++		return 0;
++	}
++	rc = apr_cmd("AFE stop SEC_MI2S_RX", APR_SVC_AFE, 0, 0,
++	    AFE_PORT_CMD_DEVICE_STOP, &stop, sizeof(stop));
++	(void)sec_mi2s_clock(v_st.bclk_hz, false);
++	v_st.port_up = false;
++	return rc;
++}
++
++int
++veux_audio_apr_stream_open(uint16_t dev_bit_width)
++{
++	struct veux_mem_map mm = {
++		.mem_pool_id = ADSP_MEMORY_MAP_SHMEM8_4K_POOL,
++		.num_regions = 1,
++		.property_flag = 0,
++		.shm_addr_lsw = (uint32_t)veux_audio_shm_pa,
++		.shm_addr_msw = (uint32_t)(veux_audio_shm_pa >> 32),
++		.mem_size_bytes = veux_audio_shm_size,
++	};
++	struct veux_open_write ow = {
++		.mode_flags = 0,
++		.sink_endpointype = 0,
++		.bits_per_sample = 16,
++		.postprocopo_id = ASM_STREAM_POSTPROCOPO_ID_NONE,
++		.dec_fmt_id = ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2,
++	};
++	struct veux_adm_open ao = {
++		.flags = 0,
++		.mode_of_operation = ADM_COPP_MODE_RX_PATH,
++		.endpoint_id_1 = AFE_PORT_ID_SECONDARY_MI2S_RX,
++		.endpoint_id_2 = ADM_ENDPOINT_IGNORE,
++		.topology_id = NULL_COPP_TOPOLOGY,
++		.dev_num_channel = SND_CHANNELS,
++		.bit_width = dev_bit_width,
++		.sample_rate = SND_RATE,
++		.dev_channel_mapping = { PCM_CHANNEL_FL, PCM_CHANNEL_FR },
++	};
++	struct veux_adm_map map = {
++		.matrix_id = ADM_MATRIX_ID_AUDIO_RX,
++		.num_sessions = 1,
++		.session_id = ASM_SESSION,
++		.num_copps = 1,
++	};
++	struct veux_media_fmt fmt = {
++		.fmt_blk_size = sizeof(struct veux_media_fmt) - 4,
++		.num_channels = 2,
++		.bits_per_sample = 16,
++		.sample_rate = SND_RATE,
++		.is_signed = 1,
++		.channel_mapping = { PCM_CHANNEL_FL, PCM_CHANNEL_FR },
++	};
++	uint32_t run[3] = { 0, 0, 0 };
++	int rc;
++
++	if (v_st.stream_open || v_st.mem_handle != 0) {
++		return -EBUSY;
++	}
++	if (!v_st.port_up) {
++		return -ENXIO;
++	}
++	if ((veux_audio_shm_pa & 0xFFFu) != 0 || veux_audio_shm_size == 0 || (veux_audio_shm_size & 0xFFFu) != 0) {
++		return -EINVAL;
++	}
++
++	rc = apr_cmd("ASM map shm", APR_SVC_ASM, 0, 0, ASM_CMD_SHARED_MEM_MAP_REGIONS, &mm, sizeof(mm));
++	if (rc == 0 && (v_rsp.opcode != ASM_CMDRSP_SHARED_MEM_MAP_REGIONS || v_rsp.pl[0] == 0)) {
++		printf("VEUX SPK: ASM map shm bad reply op %#x handle %#x\n", v_rsp.opcode, v_rsp.pl[0]);
++		rc = -EPROTO;
++	}
++	if (rc != 0) {
++		return rc;
++	}
++	v_st.mem_handle = v_rsp.pl[0];
++
++	rc = apr_cmd("ASM open write", APR_SVC_ASM, ASM_PORT, ASM_PORT,
++	    ASM_STREAM_CMD_OPEN_WRITE_V3, &ow, sizeof(ow));
++	if (rc != 0) {
++		goto fail;
++	}
++	v_st.stream_open = true;
++
++	rc = apr_cmd("ADM open", APR_SVC_ADM, AFE_PORT_ID_SECONDARY_MI2S_RX,
++	    AFE_PORT_ID_SECONDARY_MI2S_RX, ADM_CMD_DEVICE_OPEN_V5, &ao, sizeof(ao));
++	if (rc == 0 && (v_rsp.opcode != ADM_CMDRSP_DEVICE_OPEN_V5 || v_rsp.len < 8 ||
++	    (v_rsp.pl[1] & 0xFFFFu) >= INVALID_COPP_ID)) {
++		printf("VEUX SPK: ADM open bad reply op %#x copp %#x\n", v_rsp.opcode, v_rsp.pl[1] & 0xFFFFu);
++		rc = -EPROTO;
++	}
++	if (rc != 0) {
++		goto fail;
++	}
++	v_st.copp_id = (uint16_t)(v_rsp.pl[1] & 0xFFFFu);
++
++	map.copp_id = v_st.copp_id;
++	rc = apr_cmd("ADM matrix map", APR_SVC_ADM, 0, 0, ADM_CMD_MATRIX_MAP_ROUTINGS_V5, &map, sizeof(map));
++	if (rc != 0) {
++		goto fail;
++	}
++
++	rc = apr_cmd("ASM media fmt", APR_SVC_ASM, ASM_PORT, ASM_PORT,
++	    ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2, &fmt, sizeof(fmt));
++	if (rc != 0) {
++		goto fail;
++	}
++
++	v_st.underflows = 0;
++	rc = apr_cmd("ASM run", APR_SVC_ASM, ASM_PORT, ASM_PORT, ASM_SESSION_CMD_RUN_V2, run, sizeof(run));
++	if (rc != 0) {
++		goto fail;
++	}
++	v_st.running = true;
++	printf("VEUX SPK: stream running: ASM %u -> COPP %u -> SEC_MI2S_RX, shm %#x\n",
++	    ASM_SESSION, v_st.copp_id, v_st.mem_handle);
++	return 0;
++
++fail:
++	(void)veux_audio_apr_stream_close();
++	return rc;
++}
++
++int
++veux_audio_apr_stream_close(void)
++{
++	uint32_t handle, i, busy;
++	uint64_t deadline;
++	int rc = 0, r;
++
++	if (v_st.running) {
++		v_st.running = false;
++		deadline = mach_absolute_time() + ms_abs(500);
++		while (veux_audio_apr_writes_in_flight() != 0 && mach_absolute_time() < deadline) {
++			IOSleep(5);
++		}
++	}
++	if (v_st.stream_open) {
++		r = apr_cmd("ASM close", APR_SVC_ASM, ASM_PORT, ASM_PORT, ASM_STREAM_CMD_CLOSE, NULL, 0);
++		rc = rc ? rc : r;
++		v_st.stream_open = false;
++	}
++	if (v_st.copp_id != SND_NO_COPP) {
++		r = apr_cmd("ADM close", APR_SVC_ADM, AFE_PORT_ID_SECONDARY_MI2S_RX,
++		    v_st.copp_id, ADM_CMD_DEVICE_CLOSE_V5, NULL, 0);
++		rc = rc ? rc : r;
++		v_st.copp_id = SND_NO_COPP;
++	}
++	if (v_st.mem_handle != 0) {
++		handle = v_st.mem_handle;
++		r = apr_cmd("ASM unmap shm", APR_SVC_ASM, 0, 0,
++		    ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &handle, sizeof(handle));
++		rc = rc ? rc : r;
++		v_st.mem_handle = 0;
++	}
++	for (i = 0; i < SND_WR_SLOTS; i++) {
++		busy = 1;
++		if (__atomic_compare_exchange_n(&v_wr[i].busy, &busy, 0, false,
++		    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++			__atomic_fetch_sub(&v_wr_inflight, 1, __ATOMIC_RELEASE);
++		}
++	}
++	if (v_st.underflows != 0) {
++		printf("VEUX SPK: stream closed after %u underflows\n", v_st.underflows);
++	}
++	return rc;
++}
++
++void
++veux_audio_apr_set_write_done(veux_audio_write_done_fn fn)
++{
++	__atomic_store_n(&v_wr_cb, fn, __ATOMIC_RELEASE);
++}
++
++uint32_t
++veux_audio_apr_writes_in_flight(void)
++{
++	return __atomic_load_n(&v_wr_inflight, __ATOMIC_ACQUIRE);
++}
++
++int
++veux_audio_apr_write(uint32_t off, uint32_t len)
++{
++	struct {
++		struct veux_apr_hdr h;
++		struct veux_write w;
++	} __attribute__((packed)) pkt;
++	uint64_t addr = veux_audio_shm_pa + off;
++	uint32_t slot, idle;
++	int txrc;
++
++	if (!v_st.running) {
++		return -ENXIO;
++	}
++	if (len == 0 || (len % SND_FRAME_BYTES) != 0 || off > veux_audio_shm_size ||
++	    len > veux_audio_shm_size - off || (addr & 31u) != 0) {
++		return -EINVAL;
++	}
++	for (slot = 0; slot < SND_WR_SLOTS; slot++) {
++		idle = 0;
++		if (__atomic_compare_exchange_n(&v_wr[slot].busy, &idle, 1, false,
++		    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++			break;
++		}
++	}
++	if (slot == SND_WR_SLOTS) {
++		return -EBUSY;
++	}
++	v_wr[slot].off = off;
++	v_wr[slot].len = len;
++	__atomic_fetch_add(&v_wr_inflight, 1, __ATOMIC_RELEASE);
++
++	apr_hdr(&pkt.h, APR_SVC_ASM, ASM_PORT, ASM_PORT, SND_TOK_WRITE | slot,
++	    ASM_DATA_CMD_WRITE_V2, sizeof(pkt.w));
++	pkt.w = (struct veux_write){
++		.buf_addr_lsw = (uint32_t)addr,
++		.buf_addr_msw = (uint32_t)(addr >> 32),
++		.mem_map_handle = v_st.mem_handle,
++		.buf_size = len,
++		.seq_id = slot,
++	};
++	txrc = veux_apr_tx(&pkt, sizeof(pkt));
++	if (txrc != 0) {
++		__atomic_fetch_sub(&v_wr_inflight, 1, __ATOMIC_RELEASE);
++		__atomic_store_n(&v_wr[slot].busy, 0, __ATOMIC_RELEASE);
++		return -txrc;
++	}
++	return 0;
++}
++
++static void
++write_done(uint32_t slot, uint32_t status)
++{
++	veux_audio_write_done_fn cb;
++	uint32_t off, len, busy = 1;
++
++	if (slot >= SND_WR_SLOTS) {
++		return;
++	}
++	off = v_wr[slot].off;
++	len = v_wr[slot].len;
++	if (!__atomic_compare_exchange_n(&v_wr[slot].busy, &busy, 0, false,
++	    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++		return;
++	}
++	__atomic_fetch_sub(&v_wr_inflight, 1, __ATOMIC_RELEASE);
++	if (status != ADSP_EOK) {
++		printf("VEUX SPK: write %#x+%#x: ADSP %s (%#x)\n", off, len, adsp_err(status), status);
++	}
++	cb = __atomic_load_n(&v_wr_cb, __ATOMIC_ACQUIRE);
++	if (cb != NULL) {
++		cb(off, len, status);
++	}
++}
++
++void
++veux_audio_apr_rx(const void *pkt, uint32_t len)
++{
++	struct veux_apr_hdr h;
++	uint32_t pl[32];
++	uint32_t hlen, plen, status, want;
++
++	if (pkt == NULL || len < APR_HDR_SIZE) {
++		return;
++	}
++	memcpy(&h, pkt, sizeof(h));
++	hlen = ((h.hdr_field >> 4) & 0xFu) * 4u;
++	if (hlen < APR_HDR_SIZE || h.pkt_size < hlen || h.pkt_size > len) {
++		printf("VEUX SPK: bad APR pkt (field %#x size %u/%u)\n", h.hdr_field, h.pkt_size, len);
++		return;
++	}
++	plen = h.pkt_size - hlen;
++	bzero(pl, sizeof(pl));
++	memcpy(pl, (const uint8_t *)pkt + hlen, plen < sizeof(pl) ? plen : sizeof(pl));
++
++	switch (h.opcode) {
++	case ASM_DATA_EVENT_WRITE_DONE_V2:
++		write_done(h.token & ~SND_TOK_WRITE, plen >= 16 ? pl[3] : ADSP_EFAILED);
++		return;
++	case ASM_SESSION_EVENT_RX_UNDERFLOW:
++		if ((v_st.underflows++ & 0xFFu) == 0) {
++			printf("VEUX SPK: ASM underflow (%u so far)\n", v_st.underflows);
++		}
++		return;
++	case APR_RSP_ACCEPTED:
++	case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE:
++		return;
++	case APR_BASIC_RSP_RESULT:
++		status = plen >= 8 ? pl[1] : ADSP_EFAILED;
++		if (h.token & SND_TOK_WRITE) {
++			write_done(h.token & ~SND_TOK_WRITE, status != ADSP_EOK ? status : ADSP_EABORTED);
++			return;
++		}
++		break;
++	case ADM_CMDRSP_DEVICE_OPEN_V5:
++		status = plen >= 4 ? pl[0] : ADSP_EFAILED;
++		break;
++	case AFE_CMDRSP_REMOTE_LPASS_CORE_HW_VOTE:
++	default:
++		status = ADSP_EOK;
++		break;
++	}
++
++	want = h.token;
++	if (want == 0 || !__atomic_compare_exchange_n(&v_rsp.token, &want, 0, false,
++	    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++		printf("VEUX SPK: unclaimed APR op %#x tok %#x svc %u port %#x\n",
++		    h.opcode, h.token, h.src_svc, h.src_port);
++		return;
++	}
++	v_rsp.opcode = h.opcode;
++	v_rsp.status = status;
++	v_rsp.len = plen;
++	memcpy(v_rsp.pl, pl, sizeof(pl));
++	__atomic_store_n(&v_rsp.done, 1, __ATOMIC_RELEASE);
++}
++
++#endif /* ARM64_BOARD_CONFIG_VEUX */

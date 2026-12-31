@@ -35,8 +35,10 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 /* ---- AudioServerPlugIn, as macOS's AudioServerPlugIn.h and AudioHardwareBase.h define it ---- */
@@ -162,6 +164,19 @@ enum {
 #define PERIOD          16384   /* frames between the zero time stamps a device gives */
 #define VOLUME_DB       48.0f
 
+/* /dev/veux-audio ioctls (must match bsd/dev/veux_speaker.c). */
+struct veux_audio_acf {
+	uint32_t len;
+	uint32_t pad;
+	uint64_t ptr;
+};
+#define VEUX_AUDIO_IOC_SET_ACF   _IOW('V', 1, struct veux_audio_acf)
+#define VEUX_AUDIO_IOC_SET_BELOW _IOW('V', 2, uint32_t)
+#define VEUX_AUDIO_MUTE_BELOW    720u
+#define VEUX_AUDIO_MIN_BELOW     96u   /* -12 dB cap during initial bring-up */
+#define VEUX_AUDIO_ACF_PATH      "/private/var/firmware/aw882xx_pid_2113_acf.bin"
+#define VEUX_AUDIO_ACF_MAX       16384u
+
 struct device {
 	AudioObjectID id, out, in;
 	UInt32 out_channels, in_channels;
@@ -184,6 +199,8 @@ static Boolean inactive[O_LAST + 1];
 static Float32 volume = 1.0f;
 static int haptic = -1;                 /* /dev/veux-haptic; -2 when it could not be opened */
 static UInt64 haptic_frames, haptic_loud;
+static int speaker = -1;                /* /dev/veux-audio; -2 when it could not be opened */
+static bool speaker_acf_tried;
 
 static void
 say(const char *fmt, ...)
@@ -252,6 +269,47 @@ to_scalar(Float32 db)
 {
 	Float32 s = 1.0f + db / VOLUME_DB;
 	return s < 0 ? 0 : s > 1 ? 1 : s;
+}
+
+static uint32_t
+volume_to_below(Float32 s)
+{
+	if (s <= 0.0f) {
+		return VEUX_AUDIO_MUTE_BELOW;
+	}
+	if (s >= 1.0f) {
+		return VEUX_AUDIO_MIN_BELOW;
+	}
+	return VEUX_AUDIO_MIN_BELOW +
+	    (uint32_t)((1.0f - s) * (Float32)(VEUX_AUDIO_MUTE_BELOW - VEUX_AUDIO_MIN_BELOW) + 0.5f);
+}
+
+static void
+speaker_load_acf(int fd)
+{
+	static uint8_t acf_data[VEUX_AUDIO_ACF_MAX];
+	int afd = open(VEUX_AUDIO_ACF_PATH, O_RDONLY);
+	if (afd < 0) {
+		say("veuxaudio: ACF missing (%s: %s); using kernel defaults\n",
+		    VEUX_AUDIO_ACF_PATH, strerror(errno));
+		return;
+	}
+	ssize_t n = read(afd, acf_data, sizeof(acf_data));
+	close(afd);
+	if (n <= 0) {
+		say("veuxaudio: ACF read failed (%zd, %s)\n", n, strerror(errno));
+		return;
+	}
+	struct veux_audio_acf req = {
+		.len = (uint32_t)n,
+		.pad = 0,
+		.ptr = (uint64_t)(uintptr_t)acf_data,
+	};
+	if (ioctl(fd, VEUX_AUDIO_IOC_SET_ACF, &req) == 0) {
+		say("veuxaudio: ACF loaded (%zd bytes)\n", n);
+	} else {
+		say("veuxaudio: SET_ACF failed (%s)\n", strerror(errno));
+	}
 }
 
 /* ---- properties ---- */
@@ -513,7 +571,12 @@ set_data(DriverRef drv, AudioObjectID o, pid_t pid, const AudioObjectPropertyAdd
 		Float32 f = *(const Float32 *)data;
 		pthread_mutex_lock(&lock);
 		volume = a->mSelector == P_DB ? to_scalar(f) : (f < 0 ? 0 : f > 1 ? 1 : f);
+		int sfd = speaker;
+		uint32_t below = volume_to_below(volume);
 		pthread_mutex_unlock(&lock);
+		if (sfd >= 0) {
+			(void)ioctl(sfd, VEUX_AUDIO_IOC_SET_BELOW, &below);
+		}
 		AudioObjectPropertyAddress changed[2] = { { P_SCALAR, SCOPE_GLOBAL, 0 }, { P_DB, SCOPE_GLOBAL, 0 } };
 		if (host) {
 			host->PropertiesChanged(host, O_VOLUME, 2, changed);
@@ -624,6 +687,20 @@ start_io(__unused DriverRef drv, AudioObjectID o, __unused UInt32 client)
 				}
 			}
 			haptic_frames = haptic_loud = 0;
+		} else if (d->id == O_SPEAKER) {
+			if (speaker == -1) {
+				speaker = open("/dev/veux-audio", O_RDWR | O_NONBLOCK);
+				say("veuxaudio: the speaker starts (/dev/veux-audio: %s)\n", speaker >= 0 ? "open" : strerror(errno));
+				if (speaker < 0) {
+					speaker = -2;
+				}
+			}
+			if (speaker >= 0 && !speaker_acf_tried) {
+				speaker_acf_tried = true;
+				speaker_load_acf(speaker);
+				uint32_t below = volume_to_below(volume);
+				(void)ioctl(speaker, VEUX_AUDIO_IOC_SET_BELOW, &below);
+			}
 		}
 	}
 	pthread_mutex_unlock(&lock);
@@ -712,7 +789,11 @@ do_io(__unused DriverRef drv, __unused AudioObjectID o, AudioObjectID stream, __
 			(void)write(haptic, buf, (size_t)frames * 2);  /* the kernel never waits */
 		}
 	}
-	/* the speaker's output goes nowhere for now */
+	else if (op == IO_WRITE_MIX && stream == O_SPEAKER_OUT) {
+		if (speaker >= 0) {
+			(void)write(speaker, buf, (size_t)frames * 4);
+		}
+	}
 	return 0;
 }
 
